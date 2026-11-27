@@ -181,6 +181,11 @@ details.hof[open] > summary { margin-bottom: 10px; }
 /* Tutorial pop-up */
 .tut { max-width: 620px; line-height: 1.5; }
 .tut ul, .tut ol { padding-left: 20px; } .tut li { margin: 4px 0; }
+/* Replay viewer: lineups */
+.rp-lineups { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0 10px; }
+.rp-lineups table { flex: 1 1 220px; }
+.rp-lineups th { text-align: left; }
+.rp-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; border: 2px solid; margin-right: 5px; vertical-align: -1px; }
 </style>
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#050608">
@@ -952,16 +957,25 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     return false;
   };
   E.lite = st => E.liteOut(st) || (!E.LITE_OFF && E.userEliminated(st));
+  // Lineups straight from the coach's scouting (no test games): the Gambler and the Tinkerer still pick among their top 3.
+  E.quickLineups = function (st, decide, why = 'picked from scouting (quick week)') {
+    for (const d of decide) {
+      const t = d.g[d.side], b = E.coachOf(st, t) || E.COACH.professor, c = E.candidates(st, t, 3); if (!c.length) continue;
+      const l = b.style === 'random' || b.style === 'tinker' ? pick(c.slice(0, 3)) : c[0];
+      d.g.L = d.g.L || {}; d.g.L[d.side] = l.map(p => p.id); st.teams[t].last = d.g.L[d.side];
+      d.g.why = d.g.why || {}; d.g.why[d.side] = why;
+    }
+  };
   E.planLineups = async function (st, ctx, decide, note, quick) {
     if (!decide.length) return;
-    if (E.lite(st)) {
-      for (const d of decide) {
-        const t = d.g[d.side], b = E.coachOf(st, t) || E.COACH.professor, c = E.candidates(st, t, 3);
-        const l = b.style === 'random' || b.style === 'tinker' ? pick(c.slice(0, 3)) : c[0];
-        d.g.L = d.g.L || {}; d.g.L[d.side] = l.map(p => p.id); st.teams[t].last = d.g.L[d.side];
-        d.g.why = d.g.why || {}; d.g.why[d.side] = 'picked from scouting (quick week)';
-      }
-      return;
+    if (E.lite(st)) { E.quickLineups(st, decide); return; }
+    // Everywhere else (weeks, scrimmages, playoffs, the break): coaches facing you test lineups fully; games between
+    // two computer teams use quick lineups from scouting. E.FULL_ALL = true restores full testing for every game.
+    if (!E.FULL_ALL) {
+      const U = st.userTeam, vsYou = d => d.g.home === U || d.g.away === U;
+      E.quickLineups(st, decide.filter(d => !vsYou(d)), 'picked from scouting (game without you)');
+      decide = decide.filter(vsYou);
+      if (!decide.length) return;
     }
     const mult = E.CAND_MULT;
     // E.PERF: this device's speed setting (Phone mode = 0.5: half the test games, fewer candidates).
@@ -1856,7 +1870,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     for (const t of T12) if (t !== st.userTeam) brk.picks[t] = M.botAllStar(st, t);
     const decide = [];
     for (const g of brk.games) for (const side of ['home', 'away']) if (g[side] !== st.userTeam && E.roster(st, g[side]).length >= 3) decide.push({ g, side });
-    await E.planLineups(st, ctx, decide, 'Coaches are setting break-week lineups');
+    await E.planLineups(st, ctx, decide, 'Coaches are setting break-week lineups');   // games without you: quick (see E.planLineups)
     E.news(st, `All-Star break. ${D.NAME[out]} play every league team this week: more wins than the last-place team's season total would earn them a place in the league.`, 'big');
   };
   M.botAllStar = (st, t) => { const R = E.Rv(st, t); return (E.roster(st, t).sort((a, b) => R(b) - R(a))[0] || {}).id || null; };
@@ -1876,7 +1890,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     await autoUserLineups(st, ctx, mine);
     const decide = [];
     for (const g of brk.games) for (const side of ['home', 'away']) if (g[side] !== U && (!g.L || !g.L[side])) decide.push({ g, side });
-    await E.planLineups(st, ctx, decide, 'Coaches are setting break-week lineups');
+    await E.planLineups(st, ctx, decide, 'Coaches are setting break-week lineups');   // games without you: quick (see E.planLineups)
     // A side with no possible lineup forfeits.
     const playable = brk.games.filter(g => g.L && g.L.home && g.L.away && g.L.home.length === 3 && g.L.away.length === 3);
     for (const g of brk.games) if (!playable.includes(g)) { const ok = g.L && g.L.home && g.L.home.length === 3; g.played = true; g.forfeit = true; g.winner = ok ? g.home : g.away; g.loser = ok ? g.away : g.home; g.margin = 3; }
@@ -2798,6 +2812,10 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     const P = R.prepare(st, g); P.feed = feedOf(P);
     const body = document.getElementById('modal-body');
     const name = id => st.players[id].name;
+    // Lineups: both sides' three players with number, Speed, Dex and DA as shown elsewhere in the game (never hidden values).
+    const scoutless = E.ch && E.ch(st, 'scoutless'), esc = x => String(x).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+    const sideLabel = side => { const code = side === 0 ? hdr.home : hdr.away; return D.NAME[code] || (side === 0 ? hdr.homeLabel : hdr.awayLabel) || code || (side === 0 ? 'Home' : 'Away'); };
+    const lineupTable = side => { const bs = P.balls.filter(b => b.side === side); return `<table style="font-size:12px"><tr><th colspan="2">${esc(sideLabel(side))}</th><th class=num>SPE</th><th class=num>DEX</th><th class=num>${scoutless ? 'AGI' : 'DA'}</th></tr>${bs.map(b => { const p = st.players[b.id]; return `<tr><td><span class="rp-dot" style="background:${b.col[0]};border-color:${b.col[1]}"></span>${esc(b.bottom)}</td><td>${esc(b.name)}</td><td class=num>${p.spe}</td><td class=num>${p.dex}</td><td class=num>${E.daText(st, p)}</td></tr>`; }).join('')}</table>`; };
     const boxRows = P.box.map(x => `<tr><td class="fz1">${P.balls.find(b => b.id === x.id).top} ${P.balls.find(b => b.id === x.id).bottom}</td><td class="fz2">${name(x.id)}</td><td class=num>${x.ko}</td><td class=num>${x.ast}</td><td class=num>${x.tko}</td><td class=num>${x.fo}</td><td class=num>${x.clt}</td><td class=num>${x.reb}</td><td class=num>${x.sv}</td><td class=num>${x.ps.toFixed(2)}</td></tr>`).join('');
     body.innerHTML = `<div class="replay"><canvas width="${W * DPR}" height="${H * DPR}" id="rp-c"></canvas><div class="side">
       ${opts.note ? `<div class="msg">${opts.note}</div>` : ''}
@@ -2805,6 +2823,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
       <h3 style="margin-top:0">${hdr.title || 'Replay'}</h3>
       ${hdr.banner ? `<div class="msg warn">${hdr.banner}</div>` : ''}
       ${P.match ? '' : `<div class="msg warn">This game was played with an older version of the simulator, so the replay differs from the recorded result.</div>`}
+      <div class="rp-lineups">${lineupTable(0)}${lineupTable(1)}</div>
       <div class="ctrl"><button id="rp-play" class="primary">Pause</button><button id="rp-restart">Restart</button>
         <select id="rp-speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></div>
       <div class="ctrl"><button id="rp-back">−5 s</button><button id="rp-fwd">+5 s</button><span class="tip" id="rp-time"></span></div>
