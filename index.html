@@ -740,6 +740,20 @@ BBL.SIM_VERSION = "590323f164";
   /* ---------------- Valuation ---------------- */
   const seasonVal = r => 0.35 * Math.max(0, r + 5);
   E.seasonVal = seasonVal;
+  // Coaches also value what everyone can see: the player's shown DA (the midpoint of the shown range). On the rating
+  // scale, ln(DA) tracks the 3v3 rating well across a league (correlation about 0.77); elite DA gets a premium.
+  // Valuations (trades, free agency, draft, saves) blend it in; lineups still use the coach's scouted rating.
+  E.DA_WEIGHT = 0.6;
+  E.daRating = p => {
+    const r = p && E.daRange(p); if (!r) return null;
+    if (r.avoider) return -45;
+    const d = Math.max(3, r.exact != null ? r.exact : (r.lo + r.hi) / 2);
+    return 80 - 36 * Math.log(d) + 4 * Math.pow(Math.max(0, 7 - d), 1.3);
+  };
+  E.Vv = (st, t) => {
+    const R = E.Rv(st, t);
+    return p => { const a = R(p), d = p && p.r != null ? E.daRating(p) : null; return d == null ? a : (1 - E.DA_WEIGHT) * a + E.DA_WEIGHT * d; };
+  };
   // Season Playerscore per game (regular season), or null.
   E.psg = (p, season) => { const s = p.seasons[season]; return s && s.gp ? s.ps / s.gp : null; };
   E.extras = function (st, b, t, p) {
@@ -752,14 +766,14 @@ BBL.SIM_VERSION = "590323f164";
     if (b.archetype === 'young') v += Math.max(0, 3 - E.age(st, p)) * 0.8;
     if (b.archetype === 'vet') v += Math.max(0, E.age(st, p) - 2) * 0.6;
     // Tastes only matter for players who could plausibly play.
-    if (v > 0) v *= clamp((E.Rv(st, t)(p) + 15) / 10, 0, 1);
+    if (v > 0) v *= clamp((E.Vv(st, t)(p) + 15) / 10, 0, 1);
     if (b.loyalty && p.draftedBy === t) v += b.loyalty;
     return v;
   };
   E.futureVal = function (st, b, p, t) {
     if (p.legacy) return 0;
     const left = Math.max(0, 5 - E.age(st, p)) + (st.phase.startsWith('off') ? 1 : 0);
-    let v = 0; for (let k = 1; k <= left; k++) v += seasonVal(E.Rv(st, t)(p)) * Math.pow(0.75, k);
+    let v = 0; for (let k = 1; k <= left; k++) v += seasonVal(E.Vv(st, t)(p)) * Math.pow(0.75, k);
     return b.future * v;
   };
   // Expected overall pick for a pick: weaker teams pick earlier in R1/R3, later in R2/R4.
@@ -810,7 +824,7 @@ BBL.SIM_VERSION = "590323f164";
   E.teamValue = function (st, t, players, picks, cont, b) {
     b = b || E.effBot(st, t);
     // During a market pass (E.memo set) a player's value to a coach can't change, so it's computed once.
-    const R = E.Rv(st, t), memo = E.memo;
+    const R = E.Vv(st, t), memo = E.memo;
     const parts = players.map(p => {
       const mine = p.team === t, k = memo && t + '|' + (b.key || '') + '|' + p.id + '|' + mine; let c = k && memo.get(k);
       if (!c) {
@@ -839,7 +853,7 @@ BBL.SIM_VERSION = "590323f164";
     if (a.k) return E.pickVal(st, b, a.k);
     const p = a.p;
     if (E.retiringForOthers(st, p)) return 0;
-    return E.futureVal(st, b, p) + seasonVal(E.Rv(st)(p)) * 0.9 + E.bumpVal(st, p);
+    return E.futureVal(st, b, p) + seasonVal(E.Vv(st)(p)) * 0.9 + E.bumpVal(st, p);
   };
   // After the Superball and before saving, players who just finished age 5 (or a legacy season) are about to
   // retire or need a legacy save: worthless to other teams (their own coach still values them normally).
@@ -886,8 +900,36 @@ BBL.SIM_VERSION = "590323f164";
   // quick: preseason scrimmages (practice) get a lighter test: the usual number of
   // candidates, half the games, the standard final round.
   E.QUICK_STAGES = [[0.15, 0.35], [0.25, 0.5], [0.6, 1]];
+  // Lite mode: while your team is outside the league (relegated, or Month 13 Mode before promotion), the rest of the
+  // season (preseason scrimmages included) only needs to play out, so coaches set lineups from their scouting instead of testing them, and the market
+  // runs lighter. The break (relegation games and All-Stars) is its own phase and always uses the full algorithm.
+  // Also once your team is eliminated (no playoff chance left, or out of the playoffs: when the game offers "Play to end
+  // of season") the rest of the season is quick, your own remaining games included. The break is always full.
+  E.liteOut = st => !E.LITE_OFF && st.out === st.userTeam && ['preseason', 'regular', 'playoff-pick', 'playoffs', 'awards'].includes(st.phase);
+  E.userEliminated = function (st) {
+    const U = st.userTeam, p = st.phase;
+    if (!E.inLeague(st, U)) return false;
+    if (p === 'regular') return st.teams[U].elimW != null;
+    if (p === 'awards' || p === 'playoff-pick') return !E.seeds(st).seeds.includes(U);
+    if (p === 'playoffs') {
+      const sr = ((st.playoffs || {}).series || []).find(s => s.hi === U || s.lo === U);
+      if (!sr) return true;
+      return sr.wins[sr.hi === U ? sr.lo : sr.hi] >= E.need(sr);
+    }
+    return false;
+  };
+  E.lite = st => E.liteOut(st) || (!E.LITE_OFF && E.userEliminated(st));
   E.planLineups = async function (st, ctx, decide, note, quick) {
     if (!decide.length) return;
+    if (E.lite(st)) {
+      for (const d of decide) {
+        const t = d.g[d.side], b = E.coachOf(st, t) || E.COACH.professor, c = E.candidates(st, t, 3);
+        const l = b.style === 'random' || b.style === 'tinker' ? pick(c.slice(0, 3)) : c[0];
+        d.g.L = d.g.L || {}; d.g.L[d.side] = l.map(p => p.id); st.teams[t].last = d.g.L[d.side];
+        d.g.why = d.g.why || {}; d.g.why[d.side] = 'picked from scouting (quick week)';
+      }
+      return;
+    }
     const mult = E.CAND_MULT;
     // E.PERF: this device's speed setting (Phone mode = 0.5: half the test games, fewer candidates).
     const perf = E.PERF || 1;
@@ -1015,6 +1057,27 @@ BBL.SIM_VERSION = "590323f164";
 
   /* ---------------- Playoffs ---------------- */
   E.strength = (st, t, viewer) => E.roster(st, t).map(E.Rv(st, viewer)).sort((a, b) => b - a).slice(0, 3).reduce((a, c) => a + c, 0);
+  // Coach of the Year measures. Everything uses the league's public view of players (consensus scouting + visible DA).
+  // Snapshot of every team's top-3 strength and draft capital (taken before week 1 and when the season's ballots are built).
+  E.cotySnap = function (st) {
+    const V = E.Vv(st), str = {}, picks = {};
+    for (const t of D.ALL) {
+      str[t] = Math.round(E.roster(st, t).map(V).sort((x, y) => y - x).slice(0, 3).reduce((x, c) => x + c, 0) * 10) / 10;
+      picks[t] = Math.round(st.picks.filter(k => k.owner === t && k.season >= st.season).reduce((x, k) => x + E.pickVal(st, E.NEUTRAL, k), 0) * 10) / 10;
+    }
+    return { str, picks };
+  };
+  // Lineup edge: wins beyond what each game's actual lineups predicted (counter-picks and matchups that worked).
+  E.lineupEdge = function (st, t) {
+    const V = E.Vv(st); let e = 0;
+    for (const g of st.games) {
+      if (!g.played || !g.L || !g.L.home || !g.L.away || (g.home !== t && g.away !== t)) continue;
+      const sum = ids => ids.reduce((x, id) => x + (st.players[id] ? V(st.players[id]) : -15), 0);
+      const pHome = 1 / (1 + Math.exp(-(sum(g.L.home) - sum(g.L.away) + (st.homeEdge || 0)) / 100));
+      e += (g.winner === t ? 1 : 0) - (g.home === t ? pHome : 1 - pHome);
+    }
+    return Math.round(e * 10) / 10;
+  };
   // Seeds 1–3 pick their QF opponent from 5–8 (bots take the weakest; the human picks in the UI); 4 gets the last.
   E.startPlayoffs = function (st, userChoice) {
     const { seeds } = E.seeds(st);
@@ -1061,6 +1124,7 @@ BBL.SIM_VERSION = "590323f164";
     else if (po.stage === 'SF') { po.sfLosers = po.series.map(s => s.loser); po.series = [mk(W[0], W[1], 7, 'Superball')]; po.stage = 'F'; }
     else { po.champion = W[0]; po.runnerUp = po.series[0].loser; po.stage = 'done'; st.phase = 'done';
       if (BBL.O) BBL.O.superballMvb(st, po.series[0]);
+      if (W[0] === st.userTeam && E.roster(st, W[0]).filter(E.isAvoider).length >= 9) (st.ach ??= {}).loner = true;   // achievement: Loner
       E.news(st, `🏆 The ${D.NAME[W[0]]} win the Season ${st.season} Superball!`, 'big'); }
     return true;
   };
@@ -1119,7 +1183,7 @@ BBL.SIM_VERSION = "590323f164";
   //  - a player who'd only sit on the bench is never worth more than a mid R2 pick;
   //  - no deal that a typical GM would call a robbery (bad coaches tolerate a bit more).
   function benchFor(st, t, p, after) {
-    const R = E.Rv(st, t), rank = (list) => list.map(x => R(x)).sort((a, b) => b - a).indexOf(R(p));
+    const R = E.Vv(st, t), rank = (list) => list.map(x => R(x)).sort((a, b) => b - a).indexOf(R(p));
     const nextYear = after.filter(x => !x.legacy && E.age(st, x) < 5);
     return rank(after) > 2 && (!nextYear.includes(p) || rank(nextYear) > 2);
   }
@@ -1265,9 +1329,9 @@ BBL.SIM_VERSION = "590323f164";
     for (const P of shuffle(T12)) {
       if (P === st.userTeam) continue;
       const n = Math.min(3, Math.floor(-Math.log(rnd()) * E.effBot(st, P).activity * 1.6 + rnd() * 0.6));
-      for (let i = 0; i < n && !busy.has(P); i++) tryDeal(st, P, busy, sigs);
+      for (let i = 0; i < (E.lite(st) ? Math.min(1, n) : n) && !busy.has(P); i++) tryDeal(st, P, busy, sigs);
     }
-    M.blockOffers(st, 3);
+    if (!E.liteOut(st)) M.blockOffers(st, 3);   // you can't trade while outside the league
   };
 
   /* ---------------- Human trades ---------------- */
@@ -1458,7 +1522,7 @@ BBL.SIM_VERSION = "590323f164";
     const fa0 = Object.values(st.players).filter(p => p.team === 'FA' && p.r != null);
     for (const t of shuffle(T12)) {
       if (t === st.userTeam) continue;
-      const b = E.effBot(st, t), R = E.Rv(st, t), fa = fa0.slice().sort((a, b) => R(b) - R(a));
+      const b = E.effBot(st, t), R = E.Vv(st, t), fa = fa0.slice().sort((a, b) => R(b) - R(a));
       const cand = fa.find(p => p.team === 'FA' && canJoin(st, p, t));
       if (!cand) continue;
       const worst = Math.min(...E.roster(st, t).map(x => R(x)));
@@ -1641,6 +1705,7 @@ BBL.SIM_VERSION = "590323f164";
     return res;
   };
   M.playWeekGames = async function (st, ctx, opts = {}) {
+    if (!(st.coty && st.coty[st.season] && st.coty[st.season].start) && !st.games.some(g => g.played)) ((st.coty ??= {})[st.season] ??= {}).start = E.cotySnap(st);   // Coach of the Year baseline
     const games = M.weekGames(st).filter(g => !g.played);
     const mine = games.filter(g => g.home === st.userTeam || g.away === st.userTeam);
     if (opts.auto) await autoUserLineups(st, ctx, mine);
@@ -1905,7 +1970,7 @@ BBL.SIM_VERSION = "590323f164";
     { k: 'CBOY', name: 'Clutch Ball of the Year', unit: 'CLT', stat: (p, s) => s.clt },
     { k: 'CBBOY', name: 'Comeback Ball of the Year', unit: 'PS change', from: 2, stat: (p, s, S) => { const q = prevPlayed(p, S); return q ? s.ps - q.ps : null; } },
     { k: 'RBOY', name: 'Rookie Ball of the Year', unit: 'PS/GM', perGame: true, from: 2, rookie: true, stat: (p, s) => per(s, 'ps') },
-    { k: 'COTY', name: 'Coach of the Year', unit: 'change in wins from last season (a first season vs .500)', coach: true },
+    { k: 'COTY', name: 'Coach of the Year', unit: 'coach score (in wins): record above .500 × 0.5 + change in wins from last season × 0.4 + lineup edge + roster improvement + draft capital change', coach: true },
   ];
   O.AWARD_NAME = Object.fromEntries(O.AWARDS.map(a => [a.k, a.name]).concat([['SBMVB', 'Superball MVB']]));
   O.buildBallots = function (st) {
@@ -1916,9 +1981,24 @@ BBL.SIM_VERSION = "590323f164";
       let items;
       if (a.coach) {
         const prev = (st.history.find(h => h.season === S - 1) || {}).standings || [];
-        items = T12.map(t => { const pw = (prev.find(r => r[0] === t) || [])[1]; return { team: t, coach: E.coachName(st, t), coachKey: st.teams[t].coach, stat: tab[t].w - (pw == null ? 12 : pw),   // improvement on last season (a first season is measured against .500)
-            w: tab[t].w, l: tab[t].l, prevW: pw }; })
-          .sort((x, y) => (y.stat - x.stat) || (y.w - x.w));
+        // Coach score, in wins. Roster and draft capital are compared with the end of last season (or, without that, with
+        // this preseason) and with the league's average change, so only standing out counts.
+        // A team that wasn't in the league last season (promoted) is measured from this preseason instead, so the picks
+        // and players it inherited don't count as coaching.
+        // Roster: 0.15 wins per point of top-3 strength (a drastic rebuild ≈ +2). Draft capital: 0.06 wins per value point, capped at ±2.5.
+        const C = (st.coty ??= {})[S] ??= {}; C.end = E.cotySnap(st);
+        const last = st.coty[S - 1] && st.coty[S - 1].end, wasIn = t => prev.some(r => r[0] === t);
+        const baseOf = t => (last && wasIn(t) ? last : C.start) || null;
+        const delta = (k, t) => { const b = baseOf(t); return b && b[k][t] != null ? C.end[k][t] - b[k][t] : null; };
+        const rel = (k, t) => { const ds = T12.map(u => delta(k, u)).filter(x => x != null), d = delta(k, t); return d == null || !ds.length ? 0 : d - ds.reduce((x, y) => x + y, 0) / ds.length; };
+        const r1 = x => Math.round(x * 10) / 10;
+        items = T12.map(t => {
+          const pw = (prev.find(r => r[0] === t) || [])[1], w = tab[t].w, l = tab[t].l;
+          const top = r1((w - l) / 2), change = w - (pw == null ? 12 : pw), edge = E.lineupEdge(st, t);
+          const roster = r1(0.15 * rel('str', t)), draft = r1(Math.max(-2.5, Math.min(2.5, 0.06 * rel('picks', t))));
+          return { team: t, coach: E.coachName(st, t), coachKey: st.teams[t].coach, w, l, prevW: pw, top, change, edge, roster, draft, cs: true,
+            stat: r1(0.5 * top + 0.4 * change + edge + roster + draft) };
+        }).sort((x, y) => (y.stat - x.stat) || (y.w - x.w));
       } else {
         items = players.filter(p => (!a.perGame || p.seasons[S].gp >= 8) && (!a.rookie || E.age(st, p) === 1))
           .map(p => ({ id: p.id, name: p.name, team: p.seasons[S].team, stat: a.stat(p, p.seasons[S], S) })).filter(x => x.stat != null)
@@ -1929,12 +2009,24 @@ BBL.SIM_VERSION = "590323f164";
     }
     return ballots;
   };
+  O.WILD_VOTE = c => 0.08 + 0.27 * (1 - (c.skill ?? 0.6));
+  // Buzz: every award, each candidate gets a random amount of hype that all voters feel (a media narrative), and one
+  // of them is the season's dark horse that wild votes tend to pile onto. Rerolled every award, every season.
+  O.BUZZ = 0.3;
+  O.addBuzz = items => { for (const x of items) x.buzz = gauss() * O.BUZZ; items.dark = Math.floor(rnd() * items.length); };
   O.botVote = function (st, t, k, items) {
     const c = E.coachOf(st, t) || E.NEUTRAL, lo = Math.min(...items.map(x => x.stat)), hi = Math.max(...items.map(x => x.stat));
+    // A wild vote: rerolled for every award, each coach sometimes ignores the numbers entirely and votes for anyone on
+    // the ballot (8% for the sharpest coaches, up to about 25% for the worst), so results aren't a foregone conclusion.
+    if (rnd() < O.WILD_VOTE(c)) {
+      const ok = items.map((x, i) => i).filter(i => !(k === 'COTY' && items[i].team === t));
+      if (ok.includes(items.dark) && rnd() < 0.5) return items.dark;
+      if (ok.length) return ok[Math.floor(rnd() * ok.length)];
+    }
     let best = -1, bv = -Infinity;
     items.forEach((x, i) => {
       if (k === 'COTY' && x.team === t) return;              // no self-votes
-      const v = (hi > lo ? (x.stat - lo) / (hi - lo) : 0.5) + (x.team === t ? 0.25 : 0) + gauss() * 0.3 * (1.3 - c.skill);
+      const v = (hi > lo ? (x.stat - lo) / (hi - lo) : 0.5) + (x.buzz || 0) + (x.team === t ? 0.25 : 0) + gauss() * 0.3 * (1.3 - c.skill);
       if (v > bv) { bv = v; best = i; }
     });
     return best;
@@ -1954,6 +2046,7 @@ BBL.SIM_VERSION = "590323f164";
   O.finishAwards = function (st) {
     const S = st.season, V = st.vote, res = {};
     for (const [k, items] of Object.entries(V.ballots)) {
+      O.addBuzz(items);
       for (const it of items) it.votes = 0;
       for (const t of T12) {
         let i = t === st.userTeam ? V.user[k] : O.botVote(st, t, k, items);
@@ -1981,10 +2074,13 @@ BBL.SIM_VERSION = "590323f164";
   };
 
   /* ---------------- Hall of Fame ----------------
-     Every retired player gets one look. Career score = regular-season + playoff Playerscore, + 20 per MVB, + 6 per other
-     award (Superball MVB included), + 6 per Superball title, + 2 per All-Star selection, + 3 per All-Star title.
-     A score of 160 or more (a star's whole career, or a very good career with hardware) gets you in. */
-  O.HOF_BAR = 160;
+     Every retired player gets one look, judged against his draft class (players drafted the same season).
+     Career score = regular-season + playoff Playerscore, + 15 per MVB, + 6 per other award (Superball MVB included),
+     + 8 per ring (Superball title), + 2 per All-Star selection, + 3 per All-Star title, + 3 per point of shown DA
+     under 9 (a little credit for being a great turner).
+     In: a score of 100 or more; or the best retiree of a class with no Hall of Famer yet, with 40 or more.
+     At most 4 per draft class. That puts 1–4 players from most classes in. */
+  O.HOF_BAR = 100; O.HOF_FLOOR = 40; O.HOF_CLASS_MAX = 4;
   O.careerOf = function (st, p) {
     let gp = 0, po = 0, ps = 0, pps = 0; const teams = [];
     for (const [s, x] of Object.entries(p.seasons)) { gp += x.gp || 0; po += x.po || 0; ps += x.ps || 0; pps += (x.P && x.P.ps) || 0; if (x.team && !teams.includes(x.team)) teams.push(x.team); }
@@ -1992,18 +2088,25 @@ BBL.SIM_VERSION = "590323f164";
     const titles = st.history.filter(h => p.seasons[h.season] && (p.seasons[h.season].po || 0) > 0 && p.seasons[h.season].team === h.champion).map(h => h.season);
     let asSel = 0, asWin = 0;
     for (const [s, a] of Object.entries(st.allstars || {})) for (const [d, r] of Object.entries(a.rosters || {})) if (r.some(x => x[0] === p.id)) { asSel++; if (a.champion === d) asWin++; }
-    const score = ps + pps + 20 * mvb + 6 * (awards.length - mvb) + 6 * titles.length + 2 * asSel + 3 * asWin;
-    return { gp, po, ps, pps, teams, awards, titles, asSel, asWin, score: Math.round(score * 10) / 10, seasons: Object.keys(p.seasons).length };
+    const r = E.daRange(p), da = !r || r.avoider ? null : r.exact != null ? r.exact : (r.lo + r.hi) / 2;
+    const daBonus = da == null || gp + po === 0 ? 0 : 3 * Math.max(0, 9 - da);
+    const score = ps + pps + 15 * mvb + 6 * (awards.length - mvb) + 8 * titles.length + 2 * asSel + 3 * asWin + daBonus;
+    return { gp, po, ps, pps, teams, awards, titles, asSel, asWin, da, score: Math.round(score * 10) / 10, seasons: Object.keys(p.seasons).length };
   };
   O.hofCheck = function (st) {
     st.hof = st.hof || [];
-    for (const p of Object.values(st.players)) {
-      if (p.team !== 'RET' || p.hofDone) continue;
-      p.hofDone = true;
-      const c = O.careerOf(st, p);
-      if (c.score < O.HOF_BAR) continue;
-      st.hof.push({ id: p.id, name: p.name, inducted: st.season, ...c });
-      E.news(st, `Hall of Fame: ${p.name} is inducted (${c.seasons} seasons, ${c.gp + c.po} games, ${(c.ps + c.pps).toFixed(1)} career Playerscore${c.awards.length ? ', ' + c.awards.length + ' award' + (c.awards.length > 1 ? 's' : '') : ''}${c.titles.length ? ', ' + c.titles.length + ' Superball title' + (c.titles.length > 1 ? 's' : '') : ''}).`, 'big');
+    const fresh = Object.values(st.players).filter(p => p.team === 'RET' && !p.hofDone);
+    const byClass = {};
+    for (const p of fresh) { p.hofDone = true; (byClass[p.drafted] ??= []).push({ p, c: O.careerOf(st, p) }); }
+    for (const [cls, list] of Object.entries(byClass)) {
+      let n = st.hof.filter(h => String(h.cls ?? (st.players[h.id] || {}).drafted) === cls).length;
+      for (const { p, c } of list.sort((x, y) => y.c.score - x.c.score)) {
+        if (n >= O.HOF_CLASS_MAX) break;
+        if (!(c.score >= O.HOF_BAR || (n === 0 && c.score >= O.HOF_FLOOR))) break;
+        n++;
+        st.hof.push({ id: p.id, name: p.name, inducted: st.season, cls: p.drafted, ...c });
+        E.news(st, `Hall of Fame: ${p.name} is inducted (Season ${p.drafted} class; ${c.seasons} seasons, ${c.gp + c.po} games, ${(c.ps + c.pps).toFixed(1)} career Playerscore${c.awards.length ? ', ' + c.awards.length + ' award' + (c.awards.length > 1 ? 's' : '') : ''}${c.titles.length ? ', ' + c.titles.length + ' ring' + (c.titles.length > 1 ? 's' : '') : ''}).`, 'big');
+      }
     }
   };
 
@@ -2231,7 +2334,7 @@ BBL.SIM_VERSION = "590323f164";
   const draftValue = (st, t, p) => {
     const c = E.coachOf(st, t) || E.NEUTRAL;
     // Each coach (and your auto-pick, using the league-consensus view) drafts on its own scouting read.
-    const est = E.Rv(st, t)(p) + (c.style === 'random' ? hashNoise(t, p.id) * 6 : 0);
+    const est = E.Vv(st, t)(p) + (c.style === 'random' ? hashNoise(t, p.id) * 6 : 0);
     const q = { ...p, r: est, tape: 1e12, legacy: false };   // est already includes the scouting error
     return E.futureVal({ ...st, phase: 'regular', season: st.season + 1 }, c, { ...q, drafted: st.season + 1 }) + E.extras(st, c, t, q) + c.winNow * E.seasonVal(est);
   };
@@ -2297,7 +2400,7 @@ BBL.SIM_VERSION = "590323f164";
   };
   O.botSaves = function (st, t, tier) {
     const c = E.coachOf(st, t) || E.COACH.professor, pl = E.roster(st, t).filter(p => tier[p.id] !== 'FREE' && tier[p.id] !== 'LEGACY-END');
-    const val = p => E.futureVal({ ...st, phase: 'off-saving' }, c, p, t) + E.extras(st, c, t, p) + c.winNow * E.seasonVal(E.Rv(st, t)(p)) * (tier[p.id] === 'RETIRE' ? 1.1 : 1);
+    const val = p => E.futureVal({ ...st, phase: 'off-saving' }, c, p, t) + E.extras(st, c, t, p) + c.winNow * E.seasonVal(E.Vv(st, t)(p)) * (tier[p.id] === 'RETIRE' ? 1.1 : 1);
     const ids = [];
     for (const p of pl.sort((a, b) => val(b) - val(a))) { if (val(p) < 0.6) continue; const tryIds = ids.concat([p.id]); if (!O.checkSaves(st, t, tryIds, tier)) ids.push(p.id); }
     return ids;
@@ -2873,6 +2976,7 @@ BBL.SIM_VERSION = "590323f164";
     ['elite', 'Elite', 'Have a player on your roster with a DA below 5.4 who has played 50+ games in his career.'],
     ['determined', 'Determined', 'Get back into the league after being relegated.'],
     ['risky', 'Risky', 'Win the Superball in a season where every lineup you used was a Random lineup.'],
+    ['loner', 'Loner', 'Win the Superball with 9 or more Avoiders on your roster.'],
     ['principled', 'Principled', 'Win the Superball with Immoral Commissioner (any level) as the only challenge mode.'],
     ['vengeful', 'Vengeful', 'Win the Superball with Level 10 Immoral Commissioner as the only challenge mode.'],
     ['selfSufficient', 'Self-Sufficient', 'Win the Superball with Blacklisted as the only challenge mode.'],
@@ -2888,7 +2992,7 @@ BBL.SIM_VERSION = "590323f164";
     ['everlasting', 'Everlasting', 'Earn every other achievement.'],
   ];
   const ACH_KEY = 'bbl-manager-achievements';
-  const achLoad = () => { try { return JSON.parse(localStorage.getItem(ACH_KEY) || '{}') || {}; } catch (e) { return {}; } };
+  const achLoad = () => { try { const a = JSON.parse(localStorage.getItem(ACH_KEY) || '{}') || {}; if (a.stupid && !a.loner) a.loner = a.stupid; delete a.stupid; return a; } catch (e) { return {}; } };   // Stupid was renamed Loner
   const achSave = a => { try { localStorage.setItem(ACH_KEY, JSON.stringify(a)); } catch (e) { /* storage blocked: nothing to do */ } };
   function achEarned(st) {
     const U = st.userTeam, out = new Set(), ch = st.challenges || {};
@@ -2917,6 +3021,7 @@ BBL.SIM_VERSION = "590323f164";
     if (Object.keys(st.awards || {}).some(s => (award(s, 'COTY') || {}).team === U)) out.add('renowned');
     if (st.ach && st.ach.r1p1) out.add('optimistic');
     if (st.ach && st.ach.determined) out.add('determined');
+    if (st.ach && (st.ach.loner || st.ach.stupid)) out.add('loner');
     const career = p => Object.values(p.seasons).reduce((a, x) => a + (x.gp || 0) + (x.po || 0), 0);
     if (E.roster(st, U).some(p => p.daEq != null && isFinite(p.daEq) && p.daEq + E.DA_SHOW_OFFSET < 5.4 && career(p) >= 50)) out.add('elite');
     return out;
@@ -2945,12 +3050,12 @@ BBL.SIM_VERSION = "590323f164";
 
   /* ---------------- Start screen ---------------- */
   const CHALLENGES = [
-    ['immoral', 'Immoral Commissioner', 'One random game in every N of yours is rigged so you lose (level 1: 1 in 12 … level 10: 1 in 3). Call out a loss from last week: if it was rigged you get the win; if not, 5 of your players are banned for a week.', 10],
+    ['immoral', 'Immoral Commissioner', 'One random game in every N of yours is rigged so you lose (level 1: 1 in 12 … level 10: 1 in 3). Call out a loss from last week: if it was rigged you get the win; if not, 5 of your players are banned for a week. Regular season only: playoff, All-Star and scrimmage games are never rigged.', 10],
     ['blacklisted', 'Blacklisted', 'Every team rejects every trade from you (they still trade with each other).'],
     ['faBlind', 'FA Blindness', 'You can\'t view or sign free agents (you can still release players). Can\'t be combined with Nuzlocke or Month 13 Mode.'],
     ['month13', 'Month 13 Mode', 'You run Month 13, outside the league: build a roster from free agency and win your way in during the All-Star break. Can\'t be combined with FA Blindness or Moneyball.'],
     ['dex', 'Dex Disparity', 'Every player on every other team has hidden extra Dex: +10 per level.', 5],
-    ['nuzlocke', 'Nuzlocke Mode', 'If one of your lineups loses a game, all three players retire on the spot. Can\'t be combined with FA Blindness.'],
+    ['nuzlocke', 'Nuzlocke Mode', 'If one of your lineups loses a game, all three players retire on the spot. Counts in the regular season, and in the break games if you\'re the relegated team; playoff, All-Star and scrimmage losses don\'t count. Can\'t be combined with FA Blindness.'],
     ['moneyball', 'Moneyball Mode', 'Nine of your ten starting players turn wide (DA 9+), one turns tight (DA 5–6). Win the Season 1 Superball or you\'re fired. Can\'t be combined with Month 13 Mode.'],
     ['scoutless', 'Scoutless Mode', 'DA is hidden completely; Agility is shown in its place.'],
   ];
@@ -3302,7 +3407,7 @@ BBL.SIM_VERSION = "590323f164";
 
   /* ---------------- Awards & All-Stars ---------------- */
   const awardWinner = (k, w) => w.id ? `${plink(st.players[w.id])} <span class="muted">(${D.MONTH[w.team] || w.team})</span>` : `${esc(w.coach)} <span class="muted">(${D.NAME[w.team]})</span>`;
-  const statFmt = (k, x) => k === 'COTY' ? (x.prevW == null ? `${x.w}-${x.l}` : `${x.w}-${x.l} (${sgn(x.stat)} wins)`) : k === 'CBOY' ? f1(x.stat) : k === 'CBBOY' ? sgn(Math.round(x.stat * 100) / 100) : f2(x.stat);
+  const statFmt = (k, x) => k === 'COTY' ? (!x.cs ? (x.prevW == null ? `${x.w}-${x.l}` : `${x.w}-${x.l} (${sgn(x.stat)} wins)`) : `${x.w}-${x.l} (score ${sgn(x.stat)})`) : k === 'CBOY' ? f1(x.stat) : k === 'CBBOY' ? sgn(Math.round(x.stat * 100) / 100) : f2(x.stat);
   // Ballots are shown in a random order (fixed for the season) with the stats that matter for each award.
   function ballotTable(a, V2, can) {
     const S = st.season, items = V2.ballots[a.k];
@@ -3318,7 +3423,7 @@ BBL.SIM_VERSION = "590323f164";
       CBOY: [['GP', x => ps(x).gp], ['CLT', x => ps(x).clt], ['KO', x => ps(x).ko], ['PS/GM', x => pg(ps(x), 'ps')]],
       CBBOY: [['Last season with games', x => { const q = prev(x); return q ? `S${q[0]}: ${f2(q[1].ps)} PS` : '–'; }], ['This season', x => `${f2(ps(x).ps)} PS`], ['Change', x => sgn(Math.round(x.stat * 100) / 100)]],
       RBOY: [['GP', x => ps(x).gp], ['KO', x => ps(x).ko], ['AST', x => ps(x).ast], ['PS', x => f2(ps(x).ps)], ['PS/GM', x => pg(ps(x), 'ps')]],
-      COTY: [['This season', x => `${x.w}-${x.l}`], ['Last season', x => { const r = prevRow(x); return r ? `${r[1]}-${r[2]}` : '— (vs .500)'; }], ['Win change', x => sgn(x.stat)], ['PD', x => tab[x.team] ? sgn(tab[x.team].pf - tab[x.team].pa) : '']],
+      COTY: [['Record', x => `${x.w}-${x.l}`], ['Last season', x => { const r = prevRow(x); return r ? `${r[1]}-${r[2]}` : '— (vs .500)'; }], ['Win change', x => sgn(x.change ?? x.stat)], ['Lineup edge', x => x.cs ? sgn(x.edge) : '–'], ['Roster', x => x.cs ? sgn(x.roster) : '–'], ['Draft capital', x => x.cs ? sgn(x.draft) : '–'], ['Score', x => x.cs ? sgn(x.stat) : '–']],
     }[a.k] || [];
     return `<h3>${a.name} <span class="tip">(measured by ${a.unit})</span></h3><table><tr><th></th><th>${a.k === 'COTY' ? 'Coach' : 'Player'}</th>${COLS.map(c => `<th class="num">${c[0]}</th>`).join('')}</tr>
       ${V2.order[a.k].map(i => { const x = items[i]; return `<tr class="${V2.user[a.k] === i ? 'sel' : ''}"><td>${can && !(a.k === 'COTY' && x.team === st.userTeam) ? `<input type="radio" name="v-${a.k}" data-c="vote" data-x="${a.k}" data-y="${i}" ${V2.user[a.k] === i ? 'checked' : ''}>` : ''}</td><td>${awardWinner(a.k, x)}</td>${COLS.map(c => `<td class="num">${c[1](x) ?? ''}</td>`).join('')}</tr>`; }).join('')}</table>`;
@@ -3361,7 +3466,7 @@ BBL.SIM_VERSION = "590323f164";
   V.offseason = () => {
     const p = st.phase, t = st.userTeam;
     if (['regular', 'playoffs', 'playoff-pick', 'preseason', 'break', 'awards'].includes(p)) return `<h1>Offseason & draft</h1><p class="muted">The offseason starts after the Superball. Steps: trade window → prospect creation → draft combine → draft → retirement & saving → free agency → finalize rosters → preseason.</p>${draftBoard()}`;
-    if (p === 'done') return `<h1>Offseason & draft</h1><p>The season is over. Press <b>Begin offseason</b> when you're ready.</p>${draftBoard()}`;
+    if (p === 'done') return `<h1>Offseason & draft</h1><p>The season is over. The trade window is open again (on <b>Trades</b>) and stays open until prospect creation, before the draft and saving. Press <b>Begin offseason</b> when you're ready.</p>${draftBoard()}`;
     if (p === 'off-trade') return `<h1>Offseason: trade window</h1><p>Coaching changes and any relegation have been announced (see League news). The trade window is open until the draft. When you're ready, move on to prospect creation.</p>${draftBoard()}`;
     if (p === 'off-prospects') {
       if (!st.userProspects) return `<h1>Prospect creation</h1><p class="muted">Teams outside the league don't create prospects. Run the combine when ready.</p>`;
@@ -3454,9 +3559,10 @@ BBL.SIM_VERSION = "590323f164";
   /* ---------------- History ---------------- */
   function hallOfFame() {
     const hof = st.hof || [];
-    if (!hof.length) return `<div class="card"><h2 style="margin-top:0">🏛️ Hall of Fame</h2><p class="muted">No one yet. Retired players with a huge career impact (Playerscore, awards, Superball titles, All-Star honors) are inducted here.</p></div>`;
+    if (!hof.length) return `<div class="card"><h2 style="margin-top:0">🏛️ Hall of Fame</h2><p class="muted">No one yet. When a draft class retires, its best careers (Playerscore, awards, rings, All-Star honors and a little for DA) are inducted here, usually 1–4 per class.</p></div>`;
     return `<div class="card"><h2 style="margin-top:0">🏛️ Hall of Fame</h2><div class="tablewrap">${stable('hof', [
       { k: 'player', l: 'Player', v: h => h.name, h: h => st.players[h.id] ? plink(st.players[h.id]) : esc(h.name) },
+      { k: 'cls', l: 'Class', cls: N, v: h => h.cls ?? (st.players[h.id] || {}).drafted ?? 0, h: h => { const c = h.cls ?? (st.players[h.id] || {}).drafted; return c ? 'S' + c : '–'; } },
       { k: 'ind', l: 'Inducted', cls: N, v: h => h.inducted, h: h => 'S' + h.inducted },
       { k: 'teams', l: 'Teams', v: h => h.teams.join(','), h: h => h.teams.map(t => D.ABBR[t] || t).join(', ') },
       { k: 'seasons', l: 'Seasons', cls: N, v: h => h.seasons, h: h => h.seasons },
@@ -3464,10 +3570,10 @@ BBL.SIM_VERSION = "590323f164";
       { k: 'ps', l: 'Career PS', cls: N, v: h => h.ps + h.pps, h: h => f1(h.ps + h.pps) },
       { k: 'psg', l: 'PS/GM', cls: N, v: h => h.gp ? h.ps / h.gp : 0, h: h => h.gp ? f2(h.ps / h.gp) : '–' },
       { k: 'awards', l: 'Awards', cls: N, v: h => h.awards.length, h: h => h.awards.length ? `<span title="${h.awards.map(a => 'S' + a[0] + ' ' + (O.AWARD_NAME[a[1]] || a[1])).join(', ')}">${h.awards.length}</span>` : 0 },
-      { k: 'titles', l: 'Titles', cls: N, v: h => h.titles.length, h: h => h.titles.length },
+      { k: 'titles', l: 'Rings', cls: N, v: h => h.titles.length, h: h => h.titles.length },
       { k: 'as', l: 'All-Star', cls: N, v: h => h.asSel, h: h => h.asSel + (h.asWin ? ` (${h.asWin} won)` : '') },
       { k: 'score', l: 'Score', cls: N, v: h => h.score, h: h => f1(h.score) }], hof, { k: 'ind', dir: -1 })}</div>
-      <p class="tip">Score = career Playerscore (regular season + playoffs) + 20 per MVB + 6 per other award + 6 per Superball title + 2 per All-Star selection + 3 per All-Star title; ${O.HOF_BAR}+ gets in.</p></div>`;
+      <p class="tip">Score = career Playerscore (regular season + playoffs) + 15 per MVB + 6 per other award + 8 per ring + 2 per All-Star selection + 3 per All-Star title + 3 per point of DA under 9. ${O.HOF_BAR}+ gets in; so does the best retiree of a draft class that has no Hall of Famer yet, with ${O.HOF_FLOOR}+. At most ${O.HOF_CLASS_MAX} per class.</p></div>`;
   }
   V.history = () => {
     const rows = st.history.slice().reverse();
