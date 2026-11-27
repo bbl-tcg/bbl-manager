@@ -19,7 +19,7 @@ button.primary:hover:not(:disabled) { background: #ff5555; }
 button.small { padding: 3px 8px; font-size: 12px; }
 button.ghost { background: transparent; }
 input, select { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
-input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); }
+input[type=checkbox] { width: 16px; height: 16px; accent-color: #f2c230; }   /* ordinary ticks are yellow; red/green are the trade flags */
 a { color: var(--link); cursor: pointer; text-decoration: none; }
 a:hover { text-decoration: underline; }
 #app { display: grid; grid-template-columns: 200px 1fr; grid-template-rows: 56px 1fr; height: 100vh; }
@@ -171,6 +171,13 @@ details.hist > summary { font-size: 15px; }
   .replay canvas { height: calc(100dvh - 40px); width: auto; }
   .replay .side { width: 40vw; max-height: calc(100dvh - 40px); }
 }
+/* Hall of Fame (History page): collapsible */
+details.hof > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 8px; }
+details.hof > summary::-webkit-details-marker { display: none; }
+details.hof > summary::before { content: '▸'; color: var(--muted, #8d97ab); font-size: 14px; }
+details.hof[open] > summary::before { content: '▾'; }
+details.hof > summary h2 { margin: 0; }
+details.hof[open] > summary { margin-bottom: 10px; }
 </style>
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#050608">
@@ -1142,7 +1149,7 @@ BBL.SIM_VERSION = "590323f164";
   M.live = (st, a) => a.p ? { p: st.players[a.p] } : { k: st.picks.find(k => E.pickKey(k) === a.k) };
   M.saved = a => a.p ? { p: a.p.id } : { k: E.pickKey(a.k) };
   M.descr = (st, as) => as.map(a => a.p ? a.p.name : E.pickName(a.k)).join(' + ') || 'nothing';
-  M.tradeOpen = st => st.phase === 'preseason' || (st.phase === 'regular' && st.week <= D.TRADE_DEADLINE_WEEK) || st.phase === 'off-trade' || st.phase === 'off-fa' || st.phase === 'off-finalize' || st.phase === 'done';
+  M.tradeOpen = st => st.phase === 'preseason' || (st.phase === 'regular' && st.week <= D.TRADE_DEADLINE_WEEK) || st.phase === 'off-trade' || st.phase === 'off-prospects' || st.phase === 'off-combine' || st.phase === 'off-fa' || st.phase === 'off-finalize' || st.phase === 'done';   // after the Superball it stays open until the draft starts
   // The human side: no trades while relegated, and none at all in Blacklisted (offers are simply refused).
   // Difficulty premium: a coach dealing with you wants extra value worth a share of what it gives up.
   M.userTax = (st, outgoing) => E.diff(st).tax * outgoing.reduce((s, a) => s + Math.max(0, E.marketValue(st, a)), 0);
@@ -1232,6 +1239,7 @@ BBL.SIM_VERSION = "590323f164";
   function execute(st, P, Q, get, give, note) {
     for (const a of give) { if (a.p) { st.blocked[P].push(a.p.id); a.p.team = Q; a.p.movedWeek = st.week; if (!st.teams[Q].last) {} } else a.k.owner = Q; }
     for (const a of get) { if (a.p) { st.blocked[Q].push(a.p.id); a.p.team = P; a.p.movedWeek = st.week; } else a.k.owner = P; }
+    if (st.draft && st.phase === 'off-combine' && BBL.O) BBL.O.setupDraft(st);   // the draft board follows traded picks
     // Lineups already set for this week that include traded players are re-picked.
     for (const g of st.games.concat(st.playoffs ? E.nextPlayoffGames(st) : [], st.scrim && !st.scrim.done ? st.scrim.games || [] : [])) if (!g.played && g.L) for (const side of ['home', 'away']) {
       const t = g[side]; if (g.L[side] && g.L[side].some(id => st.players[id].team !== t)) delete g.L[side];
@@ -2187,7 +2195,8 @@ BBL.SIM_VERSION = "590323f164";
     O.applySwap(st);
     st.phase = 'off-trade';
     for (const o of st.offers) if (o.status === 'pending') o.status = 'expired';
-    E.mail(st, 'The offseason has begun. The trade window is open until the draft.', { kind: 'news' });
+    E.mail(st, 'The offseason has begun. The trade window is open until the draft starts (through prospect creation and the combine).', { kind: 'news' });
+    M.botMarket(st);
   };
 
   /* ---------------- Prospect creation ---------------- */
@@ -2228,6 +2237,7 @@ BBL.SIM_VERSION = "590323f164";
     }
     if (!E.inLeague(st, st.userTeam)) st.userProspects = 0;
     st.phase = 'off-prospects';
+    M.botMarket(st);
   };
   O.addUserProspect = function (st, pr) {
     const s = { spe: Math.round(+pr.spe), dex: Math.round(+pr.dex), agi: Math.round(+pr.agi) };
@@ -2294,8 +2304,9 @@ BBL.SIM_VERSION = "590323f164";
     // Pick value curve from this class.
     const sorted = cls.map(p => p.r).sort((a, b) => b - a);
     st.pickCurve = Array.from({ length: 48 }, (_, i) => sorted[Math.min(i, sorted.length - 1)]);
-    O.setupDraft(st);
     st.phase = 'off-combine';
+    M.botMarket(st);
+    O.setupDraft(st);
     E.news(st, `Draft combine complete: ${cls.length} players, ${games.length} games. The council retrained ${retrained} brains.`, 'big');
   };
 
@@ -2312,6 +2323,8 @@ BBL.SIM_VERSION = "590323f164";
     return order;
   };
   O.setupDraft = function (st) { st.draft = { order: O.orderFrom(st, O.placement(st)), idx: 0 }; };
+  // The trade window closes when the draft starts; the order is rebuilt then so it has every pick's final owner.
+  O.startDraft = function (st) { O.setupDraft(st); st.phase = 'off-draft'; };
   // Projection while the season is still going, using the same rules on what's known so far:
   // teams currently outside the top 8 by Gold Plan (wins after elimination so far), then playoff teams —
   // already-eliminated ones first (by stage), the rest in reverse seed order.
@@ -2741,18 +2754,17 @@ BBL.SIM_VERSION = "590323f164";
       ${P.match ? '' : `<div class="msg warn">This game was played with an older version of the simulator, so the replay differs from the recorded result.</div>`}
       <div class="ctrl"><button id="rp-play" class="primary">Pause</button><button id="rp-restart">Restart</button>
         <select id="rp-speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></div>
-      <input type="range" id="rp-seek" min="0" max="${P.run.frames.length - 1}" value="0">
-      <div class="tip" id="rp-time"></div>
+      <div class="ctrl"><button id="rp-back">−5 s</button><button id="rp-fwd">+5 s</button><span class="tip" id="rp-time"></span></div>
       <div class="ctrl"><button id="rp-video">Save as video</button></div>
       <div class="rp-stats"><table style="font-size:12px"><tr><th class="fz1">Ball</th><th class="fz2">Player</th><th class=num>KO</th><th class=num>AST</th><th class=num>TKO</th><th class=num>FO</th><th class=num>CLT</th><th class=num>REB</th><th class=num>SV</th><th class=num>PS</th></tr>${boxRows}</table></div>
       <p class="tip">Yellow outline = stunned. Points = opponent balls knocked out.</p></div></div>`;
     document.getElementById('modal').style.display = 'flex';
     const c = document.getElementById('rp-c'), ctx = c.getContext('2d'); ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     let f = 0, playing = true, last = performance.now(), speed = 1, raf = 0, rec = null, ended = false;
-    const N = P.run.frames.length - 1, seek = document.getElementById('rp-seek'), time = document.getElementById('rp-time');
+    const N = P.run.frames.length - 1, time = document.getElementById('rp-time');
     const draw = () => {
       try { R.drawFrame(ctx, st, g, P, Math.floor(f), hdr); }
-      catch (err) { console.error('replay draw failed', err); playing = false; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.fillStyle = '#fff'; ctx.font = '600 18px Segoe UI, sans-serif'; ctx.fillText('This replay could not be drawn: ' + err.message, 20, 60); } seek.value = Math.floor(f); time.textContent = `${(Math.floor(f) / 50).toFixed(1)} s of ${(N / 50).toFixed(1)} s`; };
+      catch (err) { console.error('replay draw failed', err); playing = false; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.fillStyle = '#fff'; ctx.font = '600 18px Segoe UI, sans-serif'; ctx.fillText('This replay could not be drawn: ' + err.message, 20, 60); } time.textContent = `${(Math.floor(f) / 50).toFixed(1)} s`; };   // elapsed only: the game length is never shown
     if (R.stop) R.stop();                                  // only one replay loop at a time
     const loop = now => {
       if (!c.isConnected) return;
@@ -2765,7 +2777,8 @@ BBL.SIM_VERSION = "590323f164";
     document.getElementById('rp-play').onclick = e => { if (f >= N) f = 0; playing = !playing; e.target.textContent = playing ? 'Pause' : 'Play'; };
     document.getElementById('rp-restart').onclick = () => { f = 0; playing = true; document.getElementById('rp-play').textContent = 'Pause'; };
     document.getElementById('rp-speed').onchange = e => { speed = +e.target.value; };
-    seek.oninput = e => { f = +e.target.value; };
+    document.getElementById('rp-back').onclick = () => { f = Math.max(0, f - 250); };   // 50 frames a second
+    document.getElementById('rp-fwd').onclick = () => { f = Math.min(N, f + 250); };
     document.getElementById('rp-video').onclick = e => {
       if (!c.captureStream || typeof MediaRecorder === 'undefined') { alert('This browser cannot record video.'); return; }
       // WebM where the browser can record it (Chrome, Edge, Android); MP4 otherwise (Safari on iPhone/iPad/Mac).
@@ -2787,7 +2800,17 @@ BBL.SIM_VERSION = "590323f164";
 (function () {
   const D = BBL.D, E = BBL.E, M = BBL.M, O = BBL.O, R = BBL.R, Store = BBL.Store;
   let st = null, slot = null, pool = null, view = 'home', busy = false, bg = null;
-  const sub = { sel: {}, trade: { team: null, give: new Set(), get: new Set(), protect: new Set(), must: new Set(), result: null }, tradeTab: 'trading',
+  // Red flags (your assets that may never be in a counter) are kept in the save and only change when you tick/untick
+  // them: trades, Clear, switching teams and reloading leave them alone. clear() is deliberately a no-op.
+  const protectSet = () => ({
+    has: k => !!st && (st.tradeProtect || []).includes(k),
+    add: k => { if (st && !(st.tradeProtect || []).includes(k)) st.tradeProtect = (st.tradeProtect || []).concat([k]); },
+    delete: k => { if (st) st.tradeProtect = (st.tradeProtect || []).filter(x => x !== k); },
+    clear: () => {},
+    get size() { return st ? (st.tradeProtect || []).length : 0; },
+    [Symbol.iterator]: () => ((st && st.tradeProtect) || []).slice()[Symbol.iterator](),
+  });
+  const sub = { sel: {}, trade: { team: null, give: new Set(), get: new Set(), protect: protectSet(), must: new Set(), result: null }, tradeTab: 'trading',
     stats: { tab: 'leaders', sort: 'psg', dir: -1, season: null, team: 'ALL', po: false }, sched: { team: 'ALL', season: null }, newTeam: null, newCh: {},
     scrimTeam: 'ALL', sorts: {}, awardSeason: null, lastRes: null };
   const $ = id => document.getElementById(id);
@@ -2973,7 +2996,7 @@ BBL.SIM_VERSION = "590323f164";
     ['successful', 'Successful', 'Win the Superball on any save file.'],
     ['renowned', 'Renowned', 'Win Coach of the Year on any save file.'],
     ['optimistic', 'Optimistic', 'Draft a player with R1P1 on any save file.'],
-    ['elite', 'Elite', 'Have a player on your roster with a DA below 5.4 who has played 50+ games in his career.'],
+    ['elite', 'Elite', 'Have a player on your roster with a DA below 5.0 who has played 75+ games in his career.'],
     ['determined', 'Determined', 'Get back into the league after being relegated.'],
     ['risky', 'Risky', 'Win the Superball in a season where every lineup you used was a Random lineup.'],
     ['loner', 'Loner', 'Win the Superball with 9 or more Avoiders on your roster.'],
@@ -3023,7 +3046,7 @@ BBL.SIM_VERSION = "590323f164";
     if (st.ach && st.ach.determined) out.add('determined');
     if (st.ach && (st.ach.loner || st.ach.stupid)) out.add('loner');
     const career = p => Object.values(p.seasons).reduce((a, x) => a + (x.gp || 0) + (x.po || 0), 0);
-    if (E.roster(st, U).some(p => p.daEq != null && isFinite(p.daEq) && p.daEq + E.DA_SHOW_OFFSET < 5.4 && career(p) >= 50)) out.add('elite');
+    if (E.roster(st, U).some(p => p.daEq != null && isFinite(p.daEq) && p.daEq + E.DA_SHOW_OFFSET < 5.0 && career(p) >= 75)) out.add('elite');
     return out;
   }
   function achCheck() {
@@ -3219,7 +3242,7 @@ BBL.SIM_VERSION = "590323f164";
   function tradeNotice() {
     if (!inLeague()) return '<div class="msg warn">You can\'t trade while you\'re outside the league.</div>';
     if (E.ch(st, 'blacklisted')) return '<div class="msg warn">Blacklisted: every team refuses to trade with you.</div>';
-    if (!M.tradeOpen(st)) return '<div class="msg warn">The trade window is closed (it closes after week 8 and reopens after the Superball).</div>';
+    if (!M.tradeOpen(st)) return '<div class="msg warn">The trade window is closed (it closes after week 8, reopens after the Superball until the draft starts, and reopens with free agency).</div>';
     return '';
   }
   function tradingTab() {
@@ -3231,10 +3254,11 @@ BBL.SIM_VERSION = "590323f164";
     const assetList = (team, side) => {
       const set = side === 'give' ? T.give : T.get, flag = side === 'give' ? T.protect : T.must, sid = 'tr-' + side;
       const ps = sorted(E.roster(st, team), sid), ks = st.picks.filter(k => k.owner === team).sort((a, b) => a.season - b.season || a.round - b.round);
+      const lockBox = key => side === 'give' && T.protect.has(key) ? ' disabled title="Red-flagged: untick the red flag to offer it"' : '';
       const flagBox = key => `<td class="flagcell"><input type="checkbox" class="${side === 'give' ? 'red' : 'green'}" data-c="${side === 'give' ? 'protect' : 'must'}" data-x="${key}" ${flag.has(key) ? 'checked' : ''} title="${side === 'give' ? 'Never include this in a counter offer' : 'Any counter offer must include this, or reject'}"></td>`;
       return `<table><tr><th>${side === 'give' ? 'Offer' : 'Ask'}</th><th title="${side === 'give' ? 'Never in a counter' : 'Counter must include'}">${side === 'give' ? '<span class="red-dot"></span>' : '<span class="green-dot"></span>'}</th>${sortTh(sid, 'name', 'Player')}${sortTh(sid, 'age', 'Age', 'num')}${sortTh(sid, 'spe', 'SPE', 'num')}${sortTh(sid, 'dex', 'DEX', 'num')}${sortTh(sid, 'da', daHead(), 'num')}${sortTh(sid, 'gp', 'GP', 'num')}${sortTh(sid, 'psg', 'PS/GM', 'num')}</tr>
-        ${ps.map(p => { const key = 'p:' + p.id; return `<tr class="${set.has(key) ? 'sel' : ''}"><td><input type="checkbox" data-c="${side}" data-x="${key}" ${set.has(key) ? 'checked' : ''}></td>${flagBox(key)}<td>${plink(p)}${p.legacy ? ' <span class="tip">legacy</span>' : ''}</td><td class="num">${E.age(st, p)}</td><td class="num">${p.spe}</td><td class="num">${p.dex}</td><td class="num">${daTxt(p)}</td><td class="num">${(stat(p) || {}).gp || 0}</td><td class="num">${f2(psg(p))}</td></tr>`; }).join('')}
-        ${ks.map(k => { const key = 'k:' + E.pickKey(k); return `<tr class="${set.has(key) ? 'sel' : ''}"><td><input type="checkbox" data-c="${side}" data-x="${key}" ${set.has(key) ? 'checked' : ''}></td>${flagBox(key)}<td>${E.pickName(k)}</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>`; }).join('')}</table>`;
+        ${ps.map(p => { const key = 'p:' + p.id; return `<tr class="${set.has(key) ? 'sel' : ''}"><td><input type="checkbox" data-c="${side}" data-x="${key}" ${set.has(key) ? 'checked' : ''}${lockBox(key)}></td>${flagBox(key)}<td>${plink(p)}${p.legacy ? ' <span class="tip">legacy</span>' : ''}</td><td class="num">${E.age(st, p)}</td><td class="num">${p.spe}</td><td class="num">${p.dex}</td><td class="num">${daTxt(p)}</td><td class="num">${(stat(p) || {}).gp || 0}</td><td class="num">${f2(psg(p))}</td></tr>`; }).join('')}
+        ${ks.map(k => { const key = 'k:' + E.pickKey(k); return `<tr class="${set.has(key) ? 'sel' : ''}"><td><input type="checkbox" data-c="${side}" data-x="${key}" ${set.has(key) ? 'checked' : ''}${lockBox(key)}></td>${flagBox(key)}<td>${E.pickName(k)}</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>`; }).join('')}</table>`;
     };
     const coach = E.coachOf(st, T.team);
     const mineLog = st.tradeLog.filter(x => x.season === st.season).slice().reverse();
@@ -3466,7 +3490,7 @@ BBL.SIM_VERSION = "590323f164";
   V.offseason = () => {
     const p = st.phase, t = st.userTeam;
     if (['regular', 'playoffs', 'playoff-pick', 'preseason', 'break', 'awards'].includes(p)) return `<h1>Offseason & draft</h1><p class="muted">The offseason starts after the Superball. Steps: trade window → prospect creation → draft combine → draft → retirement & saving → free agency → finalize rosters → preseason.</p>${draftBoard()}`;
-    if (p === 'done') return `<h1>Offseason & draft</h1><p>The season is over. The trade window is open again (on <b>Trades</b>) and stays open until prospect creation, before the draft and saving. Press <b>Begin offseason</b> when you're ready.</p>${draftBoard()}`;
+    if (p === 'done') return `<h1>Offseason & draft</h1><p>The season is over. The trade window is open again (on <b>Trades</b>) and stays open through prospect creation and the combine, until the draft starts. Press <b>Begin offseason</b> when you're ready.</p>${draftBoard()}`;
     if (p === 'off-trade') return `<h1>Offseason: trade window</h1><p>Coaching changes and any relegation have been announced (see League news). The trade window is open until the draft. When you're ready, move on to prospect creation.</p>${draftBoard()}`;
     if (p === 'off-prospects') {
       if (!st.userProspects) return `<h1>Prospect creation</h1><p class="muted">Teams outside the league don't create prospects. Run the combine when ready.</p>`;
@@ -3559,8 +3583,9 @@ BBL.SIM_VERSION = "590323f164";
   /* ---------------- History ---------------- */
   function hallOfFame() {
     const hof = st.hof || [];
-    if (!hof.length) return `<div class="card"><h2 style="margin-top:0">🏛️ Hall of Fame</h2><p class="muted">No one yet. When a draft class retires, its best careers (Playerscore, awards, rings, All-Star honors and a little for DA) are inducted here, usually 1–4 per class.</p></div>`;
-    return `<div class="card"><h2 style="margin-top:0">🏛️ Hall of Fame</h2><div class="tablewrap">${stable('hof', [
+    const head = n => `<details class="card hof" ${sub.hofOpen ? 'open' : ''}><summary data-a="hofToggle"><h2>🏛️ Hall of Fame <span class="muted">(${n})</span></h2></summary>`;
+    if (!hof.length) return `${head(0)}<p class="muted">No one yet. When a draft class retires, its best careers (Playerscore, awards, rings, All-Star honors and a little for DA) are inducted here, usually 1–4 per class.</p></details>`;
+    return `${head(hof.length)}<div class="tablewrap">${stable('hof', [
       { k: 'player', l: 'Player', v: h => h.name, h: h => st.players[h.id] ? plink(st.players[h.id]) : esc(h.name) },
       { k: 'cls', l: 'Class', cls: N, v: h => h.cls ?? (st.players[h.id] || {}).drafted ?? 0, h: h => { const c = h.cls ?? (st.players[h.id] || {}).drafted; return c ? 'S' + c : '–'; } },
       { k: 'ind', l: 'Inducted', cls: N, v: h => h.inducted, h: h => 'S' + h.inducted },
@@ -3573,7 +3598,7 @@ BBL.SIM_VERSION = "590323f164";
       { k: 'titles', l: 'Rings', cls: N, v: h => h.titles.length, h: h => h.titles.length },
       { k: 'as', l: 'All-Star', cls: N, v: h => h.asSel, h: h => h.asSel + (h.asWin ? ` (${h.asWin} won)` : '') },
       { k: 'score', l: 'Score', cls: N, v: h => h.score, h: h => f1(h.score) }], hof, { k: 'ind', dir: -1 })}</div>
-      <p class="tip">Score = career Playerscore (regular season + playoffs) + 15 per MVB + 6 per other award + 8 per ring + 2 per All-Star selection + 3 per All-Star title + 3 per point of DA under 9. ${O.HOF_BAR}+ gets in; so does the best retiree of a draft class that has no Hall of Famer yet, with ${O.HOF_FLOOR}+. At most ${O.HOF_CLASS_MAX} per class.</p></div>`;
+      <p class="tip">Score = career Playerscore (regular season + playoffs) + 15 per MVB + 6 per other award + 8 per ring + 2 per All-Star selection + 3 per All-Star title + 3 per point of DA under 9. ${O.HOF_BAR}+ gets in; so does the best retiree of a draft class that has no Hall of Famer yet, with ${O.HOF_FLOOR}+. At most ${O.HOF_CLASS_MAX} per class.</p></details>`;
   }
   V.history = () => {
     const rows = st.history.slice().reverse();
@@ -3706,7 +3731,7 @@ BBL.SIM_VERSION = "590323f164";
         slot = `league-${Date.now()}`; view = 'home';
       });
     },
-    load: async x => { overlay('Loading', 0.5); st = E.bind(await Store.load(x)); slot = x; hideOverlay(); view = 'home'; sub.trade = { team: null, give: new Set(), get: new Set(), protect: new Set(), must: new Set(), result: null }; render(); },
+    load: async x => { overlay('Loading', 0.5); st = E.bind(await Store.load(x)); slot = x; hideOverlay(); view = 'home'; sub.trade = { team: null, give: new Set(), get: new Set(), protect: protectSet(), must: new Set(), result: null }; render(); },
     delSave: async x => { if (confirm('Delete this saved league permanently?')) { await Store.remove(x); render(); } },
     importBtn: () => $('imp').click(),
     export: () => Store.exportFile(st),
@@ -3716,6 +3741,7 @@ BBL.SIM_VERSION = "590323f164";
     player: x => playerModal(x),
     watch: x => watch(findGame(x)),
     box: x => boxModal(findGame(x)),
+    hofToggle: () => { sub.hofOpen = !sub.hofOpen; render(); },
     psort: (x, y) => {
       const s = sub.sorts[x]; sub.sorts[x] = s && s.k === y ? { k: y, dir: -s.dir } : { k: y, dir: ['num', 'name', 'age', 'player', 'team', 'tier', 'ct', 'rank'].includes(y) ? 1 : -1 };
       if (x.startsWith('box') && sub.boxGame) boxModal(sub.boxGame); else render();
@@ -3788,7 +3814,7 @@ BBL.SIM_VERSION = "590323f164";
       if (left > 0 && !confirm(`You have ${left} prospect(s) left to create. Create them with random stats and run the combine?`)) return;
       run('Draft combine', async () => { await O.runCombine(st, ctx()); view = 'offseason'; });
     },
-    startDraft: () => run('Draft', async () => { st.phase = 'off-draft'; if (!O.draftUntilUser(st)) O.finishDraft(st); view = 'offseason'; }),
+    startDraft: () => run('Draft', async () => { O.startDraft(st); if (!O.draftUntilUser(st)) O.finishDraft(st); view = 'offseason'; }),
     goDraft: () => { view = 'offseason'; render(); },
     draftPick: x => run('Draft', async () => { const e = O.makePick(st, x); if (e) alert(e); if (!O.draftUntilUser(st)) { O.finishDraft(st); sub.saves = null; } }),
     autoPick: () => run('Draft', async () => { O.botPick(st); if (!O.draftUntilUser(st)) { O.finishDraft(st); sub.saves = null; } }),
@@ -3808,7 +3834,7 @@ BBL.SIM_VERSION = "590323f164";
     propose: () => {
       const T = sub.trade, conv = s => [...s].map(k => k.startsWith('p:') ? { p: k.slice(2) } : { k: k.slice(2) });
       T.result = M.userPropose(st, T.team, conv(T.give), conv(T.get), { protect: [...T.protect].map(k => k.slice(2)), must: conv(T.must) });
-      if (T.result.status === 'accepted') { T.give.clear(); T.get.clear(); T.protect.clear(); T.must.clear(); }
+      if (T.result.status === 'accepted') { T.give.clear(); T.get.clear(); T.must.clear(); }
       changed();
     },
     askPrice: () => {
@@ -3816,17 +3842,17 @@ BBL.SIM_VERSION = "590323f164";
       T.result = M.askPrice(st, T.team, conv(T.get), { protect: [...T.protect].map(k => k.slice(2)) });
       changed();
     },
-    clearTrade: () => { const T = sub.trade; T.give.clear(); T.get.clear(); T.protect.clear(); T.must.clear(); T.result = null; render(); },
+    clearTrade: () => { const T = sub.trade; T.give.clear(); T.get.clear(); T.must.clear(); T.result = null; render(); },
     acceptCounter: () => {
       const T = sub.trade, c = T.result.counter;
       T.result = M.userPropose(st, T.team, c.give, c.get);
-      if (T.result.status === 'accepted') { T.give.clear(); T.get.clear(); T.protect.clear(); T.must.clear(); }
+      if (T.result.status === 'accepted') { T.give.clear(); T.get.clear(); T.must.clear(); }
       changed();
     },
-    loadCounter: () => { const T = sub.trade, c = T.result.counter; T.give = new Set(c.give.map(a => a.p ? 'p:' + a.p : 'k:' + a.k)); T.get = new Set(c.get.map(a => a.p ? 'p:' + a.p : 'k:' + a.k)); for (const k of T.give) T.protect.delete(k); T.result = null; render(); },
+    loadCounter: () => { const T = sub.trade, c = T.result.counter; T.give = new Set(c.give.map(a => a.p ? 'p:' + a.p : 'k:' + a.k)); T.get = new Set(c.get.map(a => a.p ? 'p:' + a.p : 'k:' + a.k)); T.result = null; render(); },
     offerYes: x => { const r = M.respondOffer(st, +x, true); alert(r.text); changed(); },
     offerNo: x => { M.respondOffer(st, +x, false); changed(); },
-    offerCounter: x => { const o = st.offers.find(y => y.id === +x); sub.trade = { team: o.from, give: new Set(o.get.map(a => a.p ? 'p:' + a.p : 'k:' + a.k)), get: new Set(o.give.map(a => a.p ? 'p:' + a.p : 'k:' + a.k)), protect: new Set(), must: new Set(), result: null }; sub.tradeTab = 'trading'; view = 'trades'; render(); },
+    offerCounter: x => { const o = st.offers.find(y => y.id === +x); sub.trade = { team: o.from, give: new Set(o.get.map(a => a.p ? 'p:' + a.p : 'k:' + a.k)), get: new Set(o.give.map(a => a.p ? 'p:' + a.p : 'k:' + a.k)), protect: protectSet(), must: new Set(), result: null }; sub.tradeTab = 'trading'; view = 'trades'; render(); },
     shopBlock: () => run('Coaches are looking at your trade block', async () => { await new Promise(r => setTimeout(r, 30)); const e = M.shopBlock(st); if (e) alert(e); }),
     statTab: x => { sub.stats.tab = x; render(); },
     sortStats: x => { const S = sub.stats; if (S.sort === x) S.dir = -S.dir; else { S.sort = x; S.dir = x === 'player' || x === 'team' ? 1 : -1; } render(); },
@@ -3842,7 +3868,7 @@ BBL.SIM_VERSION = "590323f164";
     },
   };
   // While the league works in the background, only these don't touch the season.
-  const SAFE = new Set(['view', 'player', 'watch', 'box', 'closeModal', 'psort', 'tradeTab', 'statTab', 'sortStats', 'csvLeaders', 'csvBox', 'export', 'callOut']);
+  const SAFE = new Set(['view', 'player', 'hofToggle', 'watch', 'box', 'closeModal', 'psort', 'tradeTab', 'statTab', 'sortStats', 'csvLeaders', 'csvBox', 'export', 'callOut']);
   const CH = {
     tradeTeam: v => { sub.trade = { team: v, give: sub.trade.give, get: new Set(), protect: sub.trade.protect, must: new Set(), result: null }; render(); },
     schedTeam: v => { sub.sched.team = v; render(); },
@@ -3881,8 +3907,8 @@ BBL.SIM_VERSION = "590323f164";
     const c = el.dataset.c; if (!c) return;
     if (c === 'ch') { const k = el.dataset.x; if (el.checked) sub.newCh[k] = 1; else delete sub.newCh[k]; if (el.checked) for (const x of D.CH_EXCL[k] || []) delete sub.newCh[x]; sub.newName = ($('ng-name') || {}).value || sub.newName; render(); return; }
     if (c.startsWith('pick-')) { const id = c.slice(5), s = sub.sel[id] || (sub.sel[id] = new Set()); if (el.checked) { if (s.size >= 3) { el.checked = false; return; } s.add(el.dataset.x); } else s.delete(el.dataset.x); render(); }
-    else if (c === 'give' || c === 'get') { const s = sub.trade[c]; el.checked ? s.add(el.dataset.x) : s.delete(el.dataset.x); if (c === 'give' && el.checked) sub.trade.protect.delete(el.dataset.x); sub.trade.result = null; render(); }
-    else if (c === 'protect') { const T = sub.trade; if (el.checked) { T.protect.add(el.dataset.x); T.give.delete(el.dataset.x); } else T.protect.delete(el.dataset.x); T.result = null; render(); }
+    else if (c === 'give' || c === 'get') { const s = sub.trade[c]; el.checked ? s.add(el.dataset.x) : s.delete(el.dataset.x); sub.trade.result = null; render(); }
+    else if (c === 'protect') { const T = sub.trade; if (el.checked) { T.protect.add(el.dataset.x); T.give.delete(el.dataset.x); } else T.protect.delete(el.dataset.x); T.result = null; autosave(); render(); }
     else if (c === 'must') { const T = sub.trade; el.checked ? T.must.add(el.dataset.x) : T.must.delete(el.dataset.x); T.result = null; render(); }
     else if (c === 'scrim') { const s = new Set(st.scrim.opps); if (el.checked) { if (s.size >= M.SCRIM_OPPS) { el.checked = false; alert(`Pick at most ${M.SCRIM_OPPS} teams.`); return; } s.add(el.dataset.x); } else s.delete(el.dataset.x); M.setScrimOpps(st, [...s]); changed(); }
     else if (c === 'block') { M.toggleBlock(st, el.dataset.x); changed(); }
