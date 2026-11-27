@@ -2808,8 +2808,8 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
       <div class="ctrl"><button id="rp-play" class="primary">Pause</button><button id="rp-restart">Restart</button>
         <select id="rp-speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></div>
       <div class="ctrl"><button id="rp-back">−5 s</button><button id="rp-fwd">+5 s</button><span class="tip" id="rp-time"></span></div>
-      <div class="ctrl"><button id="rp-video">Save as video</button></div>
-      <div class="rp-stats"><table style="font-size:12px"><tr><th class="fz1">Ball</th><th class="fz2">Player</th><th class=num>KO</th><th class=num>AST</th><th class=num>TKO</th><th class=num>FO</th><th class=num>CLT</th><th class=num>REB</th><th class=num>SV</th><th class=num>PS</th></tr>${boxRows}</table></div>
+      <div class="ctrl"><button id="rp-video">Save as video</button><button id="rp-boxbtn">Box score ▸</button></div>
+      <div class="rp-stats" id="rp-box" hidden><table style="font-size:12px"><tr><th class="fz1">Ball</th><th class="fz2">Player</th><th class=num>KO</th><th class=num>AST</th><th class=num>TKO</th><th class=num>FO</th><th class=num>CLT</th><th class=num>REB</th><th class=num>SV</th><th class=num>PS</th></tr>${boxRows}</table></div>
       <p class="tip">Yellow outline = stunned. Points = opponent balls knocked out.</p></div></div>`;
     document.getElementById('modal').style.display = 'flex';
     const c = document.getElementById('rp-c'), ctx = c.getContext('2d'); ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
@@ -2832,6 +2832,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     document.getElementById('rp-speed').onchange = e => { speed = +e.target.value; };
     document.getElementById('rp-back').onclick = () => { f = Math.max(0, f - 250); };   // 50 frames a second
     document.getElementById('rp-fwd').onclick = () => { f = Math.min(N, f + 250); };
+    document.getElementById('rp-boxbtn').onclick = e => { const b = document.getElementById('rp-box'); b.hidden = !b.hidden; e.target.textContent = b.hidden ? 'Box score ▸' : 'Box score ▾'; };
     document.getElementById('rp-video').onclick = e => {
       if (!c.captureStream || typeof MediaRecorder === 'undefined') { alert('This browser cannot record video.'); return; }
       // WebM where the browser can record it (Chrome, Edge, Android); MP4 otherwise (Safari on iPhone/iPad/Mac).
