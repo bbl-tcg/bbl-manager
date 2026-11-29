@@ -186,6 +186,15 @@ details.hof[open] > summary { margin-bottom: 10px; }
 .rp-lineups table { flex: 1 1 220px; }
 .rp-lineups th { text-align: left; }
 .rp-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; border: 2px solid; margin-right: 5px; vertical-align: -1px; }
+
+/* Trades: patience meter */
+.patience { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; flex-wrap: wrap; }
+.patience .lbl { font-weight: 600; }
+.patience .segs { display: inline-flex; gap: 3px; }
+.patience .seg { width: 22px; height: 9px; border-radius: 3px; background: #2fbf63; }
+.patience.low .seg { background: #f2c230; }
+.patience .seg.used { background: var(--line); }
+.patience.out .lbl { color: #e03a3a; }
 </style>
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#050608">
@@ -462,6 +471,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     D.TEAMS.splice(0, D.TEAMS.length, ...D.SLOTS.map(x => st.slot[x]));
     for (const t of D.ALL) delete D.DIV[t];
     for (const x of D.SLOTS) D.DIV[st.slot[x]] = D.SLOT_DIV[x];
+    if (BBL.O && BBL.O.hofMigrate) BBL.O.hofMigrate(st);   // one-time Hall of Fame patch for older saves
     return st;
   };
   E.inLeague = (st, t) => D.TEAMS.includes(t);
@@ -502,7 +512,16 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
   };
 
   /* ---------------- Basic accessors ---------------- */
-  E.roster = (st, t) => Object.values(st.players).filter(p => p.team === t);
+  // Active (not retired) players, cached: long leagues pile up thousands of retired players that every roster lookup
+  // used to walk through. Players are only created in E.makePlayer (which bumps st.seq) and retired players never
+  // come back, so a list refreshed whenever st.seq, the season or the phase changes always holds everyone active.
+  const liveCache = new WeakMap();
+  E.livePlayers = st => {
+    const k = st.seq + '|' + st.season + '|' + st.phase; let c = liveCache.get(st);
+    if (!c || c.k !== k) { c = { k, list: Object.values(st.players).filter(p => p.team !== 'RET') }; liveCache.set(st, c); }
+    return c.list;
+  };
+  E.roster = (st, t) => E.livePlayers(st).filter(p => p.team === t);
   E.age = (st, p) => st.season - p.drafted + 1;
   E.R = p => (p && p.r != null ? p.r : -15);    // true rating: hidden from the player, never used by coaches directly
   // Scouting. Nobody sees true ratings: each coach has its own stable error on every player, shrinking as the
@@ -817,7 +836,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
   // Expected overall pick for a pick: weaker teams pick earlier in R1/R3, later in R2/R4.
   // Team strength ranking is cached until any roster changes (rosterKey).
   let rankCache = { key: null, rank: null };
-  const rosterKey = st => Object.values(st.players).reduce((h, p) => (h * 31 + (p.team.charCodeAt(0) * 7 + p.team.charCodeAt(2)) * (p.id.length + p.id.charCodeAt(p.id.length - 1))) % 1e9, 7) + ':' + st.season;
+  const rosterKey = st => E.livePlayers(st).reduce((h, p) => (h * 31 + (p.team.charCodeAt(0) * 7 + p.team.charCodeAt(2)) * (p.id.length + p.id.charCodeAt(p.id.length - 1))) % 1e9, 7) + ':' + st.season;
   // For the next draft, slots follow the projected (or final) draft order once games have been played.
   let projCache = { key: null, map: null };
   function nextDraftSlot(st, k) {
@@ -1199,6 +1218,10 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
   const canJoin = (st, p, t) => !st.blocked[t].includes(p.id);
   const ownsAll = (st, t, as) => as.every(a => a.p ? (a.p && a.p.team === t) : (a.k && a.k.owner === t));
 
+  // Your red flags (st.tradeProtect, keys 'p:<id>' / 'k:<pick key>') also keep those assets out of every offer a
+  // computer team sends you.
+  const redFlagged = (st, a) => { const r = st.tradeProtect; if (!r || !r.length) return false; const own = a.p ? a.p.team : a.k.owner; return own === st.userTeam && r.includes(a.p ? 'p:' + a.p.id : 'k:' + E.pickKey(a.k)); };
+  M.redFlagged = redFlagged;
   function assetsOf(st, t, excl = new Set()) {
     const b = E.coachOf(st, t);
     const ps = E.roster(st, t).filter(p => !excl.has(p.id)).map(p => ({ p }));
@@ -1256,7 +1279,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
   function balance(st, P, Q, get, give, side, need, keep, poolOverride) {
     const pool = poolOverride || (side === 'give' ? assetsOf(st, P, new Set(give.map(a => a.p ? a.p.id : E.pickKey(a.k)))) : assetsOf(st, Q, new Set(get.map(a => a.p ? a.p.id : E.pickKey(a.k)))));
     const used = new Set([...get, ...give].map(a => a.p ? a.p.id : E.pickKey(a.k)));
-    const ok = a => !used.has(a.p ? a.p.id : E.pickKey(a.k)) && (!a.p || canJoin(st, a.p, side === 'give' ? Q : P));
+    const ok = a => !used.has(a.p ? a.p.id : E.pickKey(a.k)) && (!a.p || canJoin(st, a.p, side === 'give' ? Q : P)) && !redFlagged(st, a);
     for (let step = 0; step < 4; step++) {
       const gq = gain(st, Q, give, get), gpp = gain(st, P, get, give);
       if (side === 'give' ? gq >= need : gpp >= keep) break;
@@ -1304,7 +1327,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     if (!sell) {
       const cands = [];
       for (const q of partners) for (const p of E.roster(st, q)) {
-        if (!canJoin(st, p, P) || p.movedWeek === st.week) continue;
+        if (!canJoin(st, p, P) || p.movedWeek === st.week || redFlagged(st, { p })) continue;
         const g = gain(st, P, [{ p }], []);
         if (g > 1.5) { const loss = -gain(st, q, [], [{ p }]); if (g - loss > -1.5) cands.push({ q, p, g, s: g - loss }); }
       }
@@ -1412,6 +1435,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     if (!ownsAll(st, U, give) || !ownsAll(st, Q, get)) return { status: 'invalid', text: 'Some of those assets have moved. Rebuild the offer.' };
     if (get.some(a => a.p && !canJoin(st, a.p, U))) return { status: 'invalid', text: 'One of those players can\'t rejoin your team this season.' };
     if (give.some(a => a.p && !canJoin(st, a.p, Q))) return { status: 'invalid', text: `${D.NAME[Q]} can\'t take back a player they had this season.` };
+    if (!flags.confirm) { if (M.tired(st, Q)) return { status: 'rejected', tired: true, text: tiredText(st, Q) }; M.addTension(st, Q); }   // patience
     const qc = E.coachOf(st, Q), qb = { ...E.effBot(st, Q) };
     qb.greed += M.userTax(st, getC);
     if (qc.divTrade === false && D.DIV[Q] === D.DIV[U]) return { status: 'rejected', text: voice(st, Q, 'reject') + ' (They never trade inside their division.)' };
@@ -1473,6 +1497,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     if (!get.length) return { status: 'invalid', text: 'Tick what you want from them first (the Ask column).' };
     if (!ownsAll(st, Q, get)) return { status: 'invalid', text: 'Some of those assets have moved.' };
     if (get.some(a => a.p && !canJoin(st, a.p, U))) return { status: 'invalid', text: 'One of those players can\'t rejoin your team this season.' };
+    if (M.tired(st, Q)) return { status: 'rejected', tired: true, text: tiredText(st, Q) };   // out of patience: no price talk either
     const qc = E.coachOf(st, Q), qb = { ...E.effBot(st, Q) };
     qb.greed += M.userTax(st, get);
     if (qc.divTrade === false && D.DIV[Q] === D.DIV[U]) return { status: 'rejected', text: voice(st, Q, 'reject') + ' (They never trade inside their division.)' };
@@ -1523,9 +1548,32 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     if (i >= 0) B.items.splice(i, 1); else B.items.push(savedKey.startsWith('p:') ? { p: savedKey.slice(2) } : { k: savedKey.slice(2) });
   };
   M.blockKey = st => `${st.season}|${st.phase}|${st.week}`;
+  // Patience: every proposal you make to a team uses up one of its M.TENSION_MAX. Out of patience, they refuse proposals
+  // and "What's your price?" until it comes back (3 a week). Accepting their counter doesn't count.
+  M.TENSION_MAX = 5;
+  // Patience used up, per team. It wears off at M.TENSION_RECOVER per week, so an exhausted coach has 3 proposals the
+  // next week and all 5 two weeks later. "Weeks" are counted in order: preseason, weeks 1–12, then each later phase
+  // (break, awards, playoffs, every offseason step); a new season is far enough ahead to clear everything.
+  M.TENSION_RECOVER = 3;
+  const PH_ORD = { preseason: 0, break: 13, awards: 14, 'playoff-pick': 15, playoffs: 16, done: 17, 'off-trade': 18, 'off-prospects': 19,
+    'off-combine': 20, 'off-draft': 21, 'off-saving': 22, 'off-fa': 23, 'off-finalize': 24, fired: 25 };
+  M.weekOrd = st => st.season * 100 + (st.phase === 'regular' ? st.week : PH_ORD[st.phase] ?? 0);
+  M.tension = (st, Q) => {
+    const T = st.tension; if (!T || !T.ord) return 0;   // (old saves stored a per-week count: treated as rested)
+    const used = T.n[Q] || 0, weeks = Math.max(0, M.weekOrd(st) - (T.ord[Q] ?? M.weekOrd(st)));
+    return Math.max(0, used - M.TENSION_RECOVER * weeks);
+  };
+  M.addTension = (st, Q) => {
+    const cur = M.tension(st, Q);
+    if (!st.tension || !st.tension.ord) st.tension = { n: {}, ord: {} };
+    st.tension.n[Q] = cur + 1; st.tension.ord[Q] = M.weekOrd(st);
+  };
+  M.tired = (st, Q) => M.tension(st, Q) >= M.TENSION_MAX;
+  const tiredText = (st, Q) => `${E.coachName(st, Q)} is tired of negotiating: ${D.NAME[Q]} won't talk trades again until next week (they get back 3 of their 5 proposals each week).`;
   M.canShopBlock = st => M.userCanTrade(st) && M.block(st).asked !== M.blockKey(st) && M.blockLive(st).length > 0;
   function offerToUser(st, P, give, get, why) {
     const U = st.userTeam;
+    if (get.some(a => redFlagged(st, a))) return null;   // never ask for something you red-flagged
     const o = { id: ++st.seq, from: P, to: U, give: give.map(M.saved), get: get.map(M.saved), season: st.season, week: st.week, phase: st.phase, status: 'pending', fromBlock: !!why };
     st.offers.push(o);
     const others = st.offers.filter(x => x.status === 'pending' && x.to === U && x.from !== P && x.get.some(a => o.get.some(c => (c.p && c.p === a.p) || (c.k && c.k === a.k))));
@@ -1544,7 +1592,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
       if (P === U) continue;
       const b = E.effBot(st, P);
       for (const a of items) {
-        if (a.p && !canJoin(st, a.p, P)) continue;
+        if ((a.p && !canJoin(st, a.p, P)) || redFlagged(st, a)) continue;
         if (st.offers.some(o => o.status === 'pending' && o.from === P && o.get.some(x => (x.p || x.k) === akey(a)))) continue;
         const g = gain(st, P, [a], []);
         if (g > 1) cands.push({ P, a, s: g * (0.6 + 0.8 * rnd()) * Math.sqrt(b.activity) });
@@ -1984,6 +2032,26 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     }
     return games;
   };
+  // Your own trade actions get the same per-call value cache as the bots' market pass (E.memo): in a long league
+  // (thousands of players) building a counter-offer took close to a minute without it, about a second with it.
+  for (const k of ['userPropose', 'askPrice', 'shopBlock', 'respondOffer', 'confirmTrade']) {
+    const f = M[k];
+    M[k] = function () { if (E.memo) return f.apply(this, arguments); E.memo = new Map(); try { return f.apply(this, arguments); } finally { E.memo = null; } };
+  }
+  // The 5th proposal of the week still gets a normal answer; if it's a counter, the coach makes clear it's the last one.
+  M.LAST_WORDS = ["That's my final offer this week. After this, I'm done talking.", 'Last one. Take it or leave it until next week.',
+    "This is the last time I'm sitting down with you this week.", "I'm running out of patience. This is my last counter for now.",
+    "Final answer for this week. Don't call back with another one."];
+  {
+    const f = M.userPropose;
+    M.userPropose = function (st, Q, giveS, getS, flags = {}) {
+      const r = f.apply(this, arguments);
+      if (r && !flags.confirm && !r.tired && (r.status === 'counter' || r.status === 'compete') && M.tension(st, Q) >= M.TENSION_MAX) {
+        r.text += ` ${E.coachName(st, Q)}: “${M.LAST_WORDS[Math.floor(rnd() * M.LAST_WORDS.length)]}”`; r.lastWord = true;
+      }
+      return r;
+    };
+  }
 })();
 
 // ---- offseason.js ----
@@ -2132,13 +2200,11 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
   };
 
   /* ---------------- Hall of Fame ----------------
-     Every retired player gets one look, judged against his draft class (players drafted the same season).
+     Every retired player gets one look, with everyone else who retired that offseason (the retirement class).
      Career score = regular-season + playoff Playerscore, + 15 per MVB, + 6 per other award (Superball MVB included),
      + 8 per ring (Superball title), + 2 per All-Star selection, + 3 per All-Star title, + 3 per point of shown DA
-     under 9 (a little credit for being a great turner).
-     In: a score of 100 or more; or the best retiree of a class with no Hall of Famer yet, with 40 or more.
-     At most 4 per draft class. That puts 1–4 players from most classes in. */
-  O.HOF_BAR = 100; O.HOF_FLOOR = 40; O.HOF_CLASS_MAX = 4;
+     under 9. In: a score of 170 or more, at most 4 per retirement class (often none). */
+  O.HOF_BAR = 170; O.HOF_CLASS_MAX = 4;   // user-set; on a 35-season league about the top 3% of careers
   O.careerOf = function (st, p) {
     let gp = 0, po = 0, ps = 0, pps = 0; const teams = [];
     for (const [s, x] of Object.entries(p.seasons)) { gp += x.gp || 0; po += x.po || 0; ps += x.ps || 0; pps += (x.P && x.P.ps) || 0; if (x.team && !teams.includes(x.team)) teams.push(x.team); }
@@ -2151,21 +2217,46 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     const score = ps + pps + 15 * mvb + 6 * (awards.length - mvb) + 8 * titles.length + 2 * asSel + 3 * asWin + daBonus;
     return { gp, po, ps, pps, teams, awards, titles, asSel, asWin, da, score: Math.round(score * 10) / 10, seasons: Object.keys(p.seasons).length };
   };
+  // Everyone who retired since the last check is one retirement class. Only careers scoring O.HOF_BAR or more get in,
+  // best first, at most O.HOF_CLASS_MAX per class; plenty of classes send nobody.
   O.hofCheck = function (st) {
     st.hof = st.hof || [];
-    const fresh = Object.values(st.players).filter(p => p.team === 'RET' && !p.hofDone);
-    const byClass = {};
-    for (const p of fresh) { p.hofDone = true; (byClass[p.drafted] ??= []).push({ p, c: O.careerOf(st, p) }); }
-    for (const [cls, list] of Object.entries(byClass)) {
-      let n = st.hof.filter(h => String(h.cls ?? (st.players[h.id] || {}).drafted) === cls).length;
-      for (const { p, c } of list.sort((x, y) => y.c.score - x.c.score)) {
-        if (n >= O.HOF_CLASS_MAX) break;
-        if (!(c.score >= O.HOF_BAR || (n === 0 && c.score >= O.HOF_FLOOR))) break;
-        n++;
-        st.hof.push({ id: p.id, name: p.name, inducted: st.season, cls: p.drafted, ...c });
-        E.news(st, `Hall of Fame: ${p.name} is inducted (Season ${p.drafted} class; ${c.seasons} seasons, ${c.gp + c.po} games, ${(c.ps + c.pps).toFixed(1)} career Playerscore${c.awards.length ? ', ' + c.awards.length + ' award' + (c.awards.length > 1 ? 's' : '') : ''}${c.titles.length ? ', ' + c.titles.length + ' ring' + (c.titles.length > 1 ? 's' : '') : ''}).`, 'big');
+    const cls = Object.values(st.players).filter(p => p.team === 'RET' && !p.hofDone).map(p => { p.hofDone = true; return { p, c: O.careerOf(st, p) }; });
+    let n = 0;
+    for (const { p, c } of cls.sort((x, y) => y.c.score - x.c.score)) {
+      if (n >= O.HOF_CLASS_MAX || c.score < O.HOF_BAR) break;
+      n++;
+      st.hof.push({ id: p.id, name: p.name, inducted: st.season, cls: p.drafted, ...c });
+      E.news(st, `Hall of Fame: ${p.name} is inducted (${c.seasons} seasons, ${c.gp + c.po} games, ${(c.ps + c.pps).toFixed(1)} career Playerscore${c.awards.length ? ', ' + c.awards.length + ' award' + (c.awards.length > 1 ? 's' : '') : ''}${c.titles.length ? ', ' + c.titles.length + ' ring' + (c.titles.length > 1 ? 's' : '') : ''}).`, 'big');
+    }
+  };
+
+  // One-time patch for saves made before the stricter Hall of Fame (st.hofVer < O.HOF_VER): every retiree who has already
+  // had his look is judged again, by retirement year, under today's rule (O.HOF_BAR+, at most O.HOF_CLASS_MAX a year).
+  // Inducted seasons stay as they were (the offseason after a player's last season). Retirees still waiting for their
+  // first look are left to the normal check.
+  O.HOF_VER = 3;   // bump whenever the rule changes so saves are re-judged once more
+  O.hofMigrate = function (st) {
+    if (!st || !st.players || (st.hofVer || 0) >= O.HOF_VER) return;
+    st.hofVer = O.HOF_VER;
+    const before = (st.hof || []).length;
+    if (!before && !Object.values(st.players).some(p => p.team === 'RET' && p.hofDone)) return;   // nothing to redo
+    const years = {};
+    for (const p of Object.values(st.players)) {
+      if (p.team !== 'RET' || !p.hofDone) continue;
+      const ss = Object.keys(p.seasons || {}).map(Number); if (!ss.length) continue;
+      (years[Math.max(...ss)] ??= []).push({ p, c: O.careerOf(st, p) });
+    }
+    const hof = [];
+    for (const y of Object.keys(years).map(Number).sort((a, b) => a - b)) {
+      let n = 0;
+      for (const { p, c } of years[y].sort((a, b) => b.c.score - a.c.score)) {
+        if (n >= O.HOF_CLASS_MAX || c.score < O.HOF_BAR) break;
+        n++; hof.push({ id: p.id, name: p.name, inducted: y + 1, cls: p.drafted, ...c });
       }
     }
+    st.hof = hof;
+    E.mail(st, `The Hall of Fame has new, stricter rules: only careers scoring ${O.HOF_BAR}+ get in, at most ${O.HOF_CLASS_MAX} from each year's retirements. Every retired player was judged again: the Hall now has ${hof.length} member${hof.length === 1 ? '' : 's'} (it had ${before}).`, { kind: 'news' });
   };
 
   /* ---------------- Alternative coaches (end of every season) ----------------
@@ -3398,8 +3489,9 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     const mineLog = st.tradeLog.filter(x => x.season === st.season).slice().reverse();
     return `${tradeNotice()}
       ${pend.length ? `<div class="card"><h2 style="margin-top:0">Offers for you</h2>${pend.map(offerCard).join('')}<p class="tip">Offers expire at the start of next week.</p></div>` : ''}
-      <div class="card"><div class="ctrl">Trade with: <select data-ch="tradeTeam">${teams.map(x => `<option value="${x}" ${x === T.team ? 'selected' : ''}>${D.NAME[x]}</option>`).join('')}</select>
+      <div class="card"><div class="ctrl">Trade with: <select data-ch="tradeTeam">${teams.map(x => `<option value="${x}" ${x === T.team ? 'selected' : ''}>${D.NAME[x]}${M.tired(st, x) ? ' (tired of negotiating)' : ''}</option>`).join('')}</select>
         <span class="muted">Coach ${esc(E.coachName(st, T.team))} — <b>${coach ? coach.title : ''}</b>: ${esc(coach ? coach.blurb : '')}</span></div>
+        ${patienceBar(T.team)}
         <div class="grid2"><div><h3>You give</h3>${assetList(t, 'give')}</div><div><h3>You get</h3>${assetList(T.team, 'get')}</div></div>
         <div class="ctrl"><button class="primary" data-a="propose" ${open ? '' : 'disabled'}>Propose trade</button><button data-a="askPrice" ${open && T.get.size ? '' : 'disabled'} title="Tick what you want from them in the Ask column; they name their price from your side (never anything you flagged red)">What's your price?</button><button data-a="clearTrade">Clear</button></div>
         <p class="tip"><span class="red-dot"></span> Red (your side): never include this in a counter offer. <span class="green-dot"></span> Green (their side): any counter has to include this, or simply reject. The first column picks what you're actually proposing. <b>What's your price?</b> asks them what they'd want from your side for the assets you ticked in the Ask column (never anything red). Each coach values players on its own scouting, which gets sharper as players build up game tape.</p>
@@ -3428,7 +3520,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
   V.fa = () => {
     const t = st.userTeam;
     if (!M.userSeesFA(st)) return `<h1>Free agency</h1><div class="msg warn">FA Blindness: you can't view or sign free agents. You can still release players on the <a data-a="view" data-x="roster">Roster</a> page.</div>`;
-    const list = Object.values(st.players).filter(p => p.team === 'FA');
+    const list = E.livePlayers(st).filter(p => p.team === 'FA');
     if (!sub.sorts.fa) sub.sorts.fa = { k: 'psg', dir: -1 };
     const open = M.faOpen(st);
     return `<h1>Free agency <span class="muted" style="font-size:15px">· your roster ${E.roster(st, t).length}/10</span></h1>
@@ -3516,7 +3608,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
       if (S.season !== st.season) body = '<p class="muted">Saving tiers are shown for the current season.</p>';
       else {
         const { tier } = O.savingInfo(st);
-        const ranked = Object.values(st.players).filter(p => D.TEAMS.includes(p.team) && ['T24', 'T48', 'O48'].includes(tier[p.id])).sort((a, b) => psg(b) - psg(a));
+        const ranked = E.livePlayers(st).filter(p => D.TEAMS.includes(p.team) && ['T24', 'T48', 'O48'].includes(tier[p.id])).sort((a, b) => psg(b) - psg(a));
         body = `<p class="tip">Players need saving if they played 4+ regular-season games or any playoff game. They're ranked by Playerscore per game: 1–24 = T24, 25–48 = T48, the rest = O48. Retirement (age 5) and legacy players aren't ranked.</p>
           ${stable('tiers', [{ k: 'rank', l: '#', cls: N, v: p => ranked.indexOf(p), h: p => ranked.indexOf(p) + 1 }, { k: 'player', l: 'Player', v: p => p.name, h: p => plink(p) }, { k: 'team', l: 'Team', v: p => p.team, h: p => tname(p.team, 1) },
             { k: 'gp', l: 'GP', cls: N, v: p => stat(p).gp, h: p => stat(p).gp }, { k: 'psg', l: 'PS/GM', cls: N, v: p => psg(p) ?? -99, h: p => f2(psg(p)) }, { k: 'tier', l: 'Tier', v: p => tier[p.id], h: p => tier[p.id] }], ranked, { k: 'rank', dir: 1 }, p => p.team === st.userTeam ? 'mine' : '')}`;
@@ -3723,10 +3815,17 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
       <p>${esc(res.text)} <b>${D.NAME[Q]} agreed to the trade.</b></p>
       <div class="ctrl"><button class="primary" data-a="confirmTrade">Confirm trade</button><button data-a="cancelTrade">Cancel</button></div></div>`;
   }
+  // Patience meter: one segment per proposal left this week.
+  function patienceBar(Q) {
+    const used = M.tension(st, Q), max = M.TENSION_MAX, left = Math.max(0, max - used);
+    const segs = Array.from({ length: max }, (_, i) => `<span class="seg ${i < used ? 'used' : ''}"></span>`).join('');
+    return `<div class="patience ${left === 0 ? 'out' : left <= 2 ? 'low' : ''}" title="Each proposal to a team uses one. They get 3 back every week, so it takes two weeks to fully recover."><span class="lbl">Patience</span><span class="segs">${segs}</span>
+      <span class="muted">${left === 0 ? `${esc(E.coachName(st, Q))} is tired of negotiating until next week (+3 each week)` : `${left} of ${max} proposals left (+3 each week)`}</span></div>`;
+  }
   function hallOfFame() {
     const hof = st.hof || [];
     const head = n => `<details class="card hof" ${sub.hofOpen ? 'open' : ''}><summary data-a="hofToggle"><h2>🏛️ Hall of Fame <span class="muted">(${n})</span></h2></summary>`;
-    if (!hof.length) return `${head(0)}<p class="muted">No one yet. When a draft class retires, its best careers (Playerscore, awards, rings, All-Star honors and a little for DA) are inducted here, usually 1–4 per class.</p></details>`;
+    if (!hof.length) return `${head(0)}<p class="muted">No one yet. Each offseason, only truly great careers among that year's retirees (Playerscore, awards, rings, All-Star honors and a little for DA) are inducted here: 0 to 4 a year, often none.</p></details>`;
     return `${head(hof.length)}<div class="tablewrap">${stable('hof', [
       { k: 'player', l: 'Player', v: h => h.name, h: h => st.players[h.id] ? plink(st.players[h.id]) : esc(h.name) },
       { k: 'cls', l: 'Class', cls: N, v: h => h.cls ?? (st.players[h.id] || {}).drafted ?? 0, h: h => { const c = h.cls ?? (st.players[h.id] || {}).drafted; return c ? 'S' + c : '–'; } },
@@ -3740,7 +3839,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
       { k: 'titles', l: 'Rings', cls: N, v: h => h.titles.length, h: h => h.titles.length },
       { k: 'as', l: 'All-Star', cls: N, v: h => h.asSel, h: h => h.asSel + (h.asWin ? ` (${h.asWin} won)` : '') },
       { k: 'score', l: 'Score', cls: N, v: h => h.score, h: h => f1(h.score) }], hof, { k: 'ind', dir: -1 })}</div>
-      <p class="tip">Score = career Playerscore (regular season + playoffs) + 15 per MVB + 6 per other award + 8 per ring + 2 per All-Star selection + 3 per All-Star title + 3 per point of DA under 9. ${O.HOF_BAR}+ gets in; so does the best retiree of a draft class that has no Hall of Famer yet, with ${O.HOF_FLOOR}+. At most ${O.HOF_CLASS_MAX} per class.</p></details>`;
+      <p class="tip">Score = career Playerscore (regular season + playoffs) + 15 per MVB + 6 per other award + 8 per ring + 2 per All-Star selection + 3 per All-Star title + 3 per point of DA under 9. Only careers of ${O.HOF_BAR}+ get in, at most ${O.HOF_CLASS_MAX} from each year's retirements, and many years send nobody.</p></details>`;
   }
   V.history = () => {
     const rows = st.history.slice().reverse();
