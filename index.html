@@ -247,6 +247,9 @@ details.hof[open] > summary { margin-bottom: 10px; }
 .lv-box tr.gap td { padding: 2px; border: 0; }
 @media (max-width: 760px), (max-aspect-ratio: 3/4) { .lv-box table { font-size: 10px; } .lv-box th, .lv-box td { padding: 2px 3px; } .lv-box td.nm { max-width: 80px; } }
 @media (min-width: 761px) and (min-aspect-ratio: 3/4) { .live-ui { width: 380px; } .lv-box table { font-size: 11px; } .lv-box th, .lv-box td { padding: 3px 4px; } }
+/* Career: coach's post-game briefing */
+.brief { background: var(--panel2); border-left: 3px solid #f2c230; border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+.brief p { margin: 4px 0; }
 </style>
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#050608">
@@ -558,10 +561,12 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
   E.DA_SHOW_OFFSET = 1.5;
   E.isAvoider = p => !!p.brain && (p.daEq == null || !isFinite(p.daEq));
   const u01 = (a, b) => { let h = 2166136261; const s = a + '|' + b; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } h ^= h >>> 13; h = Math.imul(h, 2246822519); h ^= h >>> 15; return (h >>> 0) / 4294967296; };
+  // A career player's ball (p.career: steered by the human, no brain) shows its true DA + E.CAREER_DA_SHOW instead.
+  E.CAREER_DA_SHOW = 0.5;
   E.daRange = function (p) {
-    if (!p.brain) return null;
+    if (!p.brain && !(p.career && p.daEq != null)) return null;
     if (E.isAvoider(p)) return { avoider: true };
-    const t = Math.round((p.daEq + E.DA_SHOW_OFFSET) * 10), g = p.tape || 0, W = [20, 16, 12, 8, 4];
+    const t = Math.round((p.daEq + (p.career ? E.CAREER_DA_SHOW : E.DA_SHOW_OFFSET)) * 10), g = p.tape || 0, W = [20, 16, 12, 8, 4];
     const lvl = Math.min(5, Math.floor(g / 15));
     if (lvl >= 5) return { exact: t / 10 };
     let lo = null, hi = null;
@@ -617,7 +622,9 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
   E.pickName = k => `S${k.season} ${D.MONTH[k.orig]} R${k.round}`;
   // Dex Disparity challenge: every player on another team gets hidden extra Dex (E._dexB, set by E.bind).
   E._dexB = null;
-  E.cfg = p => ({ id: p.id, name: p.name, spe: p.spe, dex: p.dex + (E._dexB && p.team !== E._dexB.u && D.ALL.includes(p.team) ? E._dexB.v : 0), agi: p.agi, brain: p.brain, num: p.num });
+  // A career player has no brain: in simulated games (lineup tests, anything not played live) the sim steers it like any
+  // brainless ball, with the typical BBL turning curve up to its DA's sharpest turn.
+  E.cfg = p => ({ id: p.id, name: p.name, spe: p.spe, dex: p.dex + (E._dexB && p.team !== E._dexB.u && D.ALL.includes(p.team) ? E._dexB.v : 0), agi: p.agi, brain: p.brain, num: p.num, ...(p.career ? { da: p.daEq } : {}) });
   E.v1 = p => 50 + 0.25 * (p.spe - 50) + 0.12 * (p.dex - 50);        // 1v1-style reputation (speed-heavy)
   E.news = (st, text, kind = 'news') => { st.news.push({ season: st.season, week: st.week, phase: st.phase, text, kind }); if (st.news.length > 600) st.news.splice(0, st.news.length - 600); };
   E.mail = (st, text, extra = {}) => { const m = { id: ++st.seq, season: st.season, week: st.week, phase: st.phase, text, read: false, ...extra }; st.inbox.unshift(m); if (st.inbox.length > 300) st.inbox.length = 300; return m; };
@@ -1045,7 +1052,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     }
     return false;
   };
-  E.lite = st => E.liteOut(st) || (!E.LITE_OFF && E.userEliminated(st));
+  E.lite = st => E.liteOut(st) || (!E.LITE_OFF && E.userEliminated(st)) || !!(st.career && !st.career.pid);   // career, before you're in the league: everything quick
   // Lineups straight from the coach's scouting (no test games): the Gambler and the Tinkerer still pick among their top 3.
   E.quickLineups = function (st, decide, why = 'picked from scouting (quick week)') {
     for (const d of decide) {
@@ -1157,6 +1164,17 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
   }
   // Simulates games whose lineups are set (g.L.home / g.L.away). Seeds are stored for replays.
   // scrim = preseason: nothing counts toward records or stats, but it's game tape for scouting.
+  // Results for games with lineups and seeds set. Player career: games with your ball in a lineup are played live
+  // (E.liveGames, provided by the UI or a test harness); the rest go to the worker pool. Results come back in order.
+  E.playOut = async function (st, ctx, games, note) {
+    const liveIdx = E.isLiveGame ? games.map((g, i) => E.isLiveGame(st, g) ? i : -1).filter(i => i >= 0) : [];
+    const simIdx = games.map((_, i) => i).filter(i => !liveIdx.includes(i));
+    const simOut = await ctx.pool.run('game', simIdx.map(i => games[i]).map(g => ({ a: g.L.home.map(id => E.cfg(st.players[id])), b: g.L.away.map(id => E.cfg(st.players[id])), seed: g.seed })), 1,
+      (d, n) => ctx.progress && ctx.progress(note || 'Playing games', d / n));
+    const out = []; simIdx.forEach((i, k) => { out[i] = simOut[k]; if (BBL.C && BBL.C.isLive && st.career && BBL.C.isLive(st, games[i])) BBL.C.simmed(st, games[i], simOut[k]); });   // career: your simulated games
+    if (liveIdx.length) { const lo = await E.liveGames(st, liveIdx.map(i => games[i])); liveIdx.forEach((i, k) => { out[i] = lo[k]; }); if (BBL.C && BBL.C.grow) for (const r of lo) BBL.C.grow(st, r); }
+    return out;
+  };
   E.simGames = async function (st, ctx, games, playoff, scrim, exhibit) {   // exhibit: All-Star and break-week games (tape only)
     // Seed + the jersey numbers at game time (they set spawn order), so replays stay exact even if numbers change later.
     for (const g of games) {
@@ -1166,8 +1184,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
       if (E._dexB) g.DX = ids.map(id => E.cfg(st.players[id]).dex);   // hidden Dex boosts at game time, for exact replays
       if (g.asg) g.TM = ids.map(id => st.players[id].team);            // All-Star balls show their own team
     }
-    const out = await ctx.pool.run('game', games.map(g => ({ a: g.L.home.map(id => E.cfg(st.players[id])), b: g.L.away.map(id => E.cfg(st.players[id])), seed: g.seed })), 1,
-      (d, n) => ctx.progress && ctx.progress(scrim ? 'Playing scrimmages' : exhibit ? 'Playing break-week games' : 'Playing games', d / n));
+    const out = await E.playOut(st, ctx, games, scrim ? 'Playing scrimmages' : exhibit ? 'Playing break-week games' : 'Playing games');
     for (const g of games) if (g.home === st.userTeam || g.away === st.userTeam) st.userLast = g.L[g.home === st.userTeam ? 'home' : 'away'].slice();
     games.forEach((g, i) => {
       const r = out[i];
@@ -1385,6 +1402,26 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     return rec;
   }
   M.execute = execute;
+  // Player career: your coach agreed to your trade request. The team that wants you most offers the package your
+  // coach likes best (a modest return is fine: you asked). Returns { to, got } or null if nobody bids.
+  M.tradeAway = function (st, p) {
+    const P = p.team; if (!T12.includes(P)) return null;
+    const pb = E.effBot(st, P); let best = null;
+    for (const Q of T12) {
+      if (Q === P || !canJoin(st, p, Q)) continue;
+      const qb = E.effBot(st, Q);
+      if ((qb.divTrade === false || pb.divTrade === false) && D.DIV[Q] === D.DIV[P]) continue;
+      if (gain(st, Q, [{ p }], []) < 0.3) continue;
+      const { give } = balance(st, Q, P, [{ p }], [], 'give', pb.greed * 0.3 - 1, qb.greed * 0.5);
+      if (!rosterOk(st, Q, [{ p }], give) || !rosterOk(st, P, give, [{ p }])) continue;
+      if (gain(st, Q, [{ p }], give) < 0) continue;
+      const gp = gain(st, P, give, [{ p }]);
+      if (!best || gp > best.gp) best = { Q, give, gp };
+    }
+    if (!best) return null;
+    execute(st, P, best.Q, best.give, [{ p }]);
+    return { to: best.Q, got: best.give.length ? M.descr(st, best.give) : 'nothing' };
+  };
   const voice = (st, t, kind) => { const c = E.coachOf(st, t); return c ? `${E.coachName(st, t)}: “${D.VOICE[c.key][kind]}”` : ''; };
 
   /* ---------------- Bot market (start of each week while trades are open) ---------------- */
@@ -1844,6 +1881,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     const games = st.scrim.games;
     if (opts.auto) await autoUserLineups(st, ctx, games.filter(g => g.home === st.userTeam || g.away === st.userTeam));
     await planScrimLineups(st, ctx);    // in case a trade cleared one
+    if (BBL.C && BBL.C.tryouts) BBL.C.tryouts(st, games, 'scrim');   // player career: coaches try out bench players
     await E.simGames(st, ctx, games, false, true);
     st.scrim.done = true; st.scrim.stage = 'done';
     E.news(st, `Preseason scrimmages are done: ${games.length} games. Watch them on the Preseason or Schedule & results page.`, 'big');
@@ -1927,6 +1965,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     await E.planLineups(st, ctx, decide.filter(d => d.side === 'away' || d.g.blind), 'Coaches are setting lineups');
     await E.planLineups(st, ctx, decide.filter(d => d.side === 'home' && !d.g.blind), 'Home coaches are counter-picking');
     await M.rigGames(st, ctx, mine);
+    if (BBL.C && BBL.C.tryouts) BBL.C.tryouts(st, games, 'week');
     await E.simGames(st, ctx, games, false);
     M.nuzlocke(st, mine);
     E.updateElimination(st);
@@ -2135,7 +2174,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
   };
   // Your own trade actions get the same per-call value cache as the bots' market pass (E.memo): in a long league
   // (thousands of players) building a counter-offer took close to a minute without it, about a second with it.
-  for (const k of ['userPropose', 'askPrice', 'shopBlock', 'respondOffer', 'confirmTrade']) {
+  for (const k of ['userPropose', 'askPrice', 'shopBlock', 'respondOffer', 'confirmTrade', 'tradeAway']) {
     const f = M[k];
     M[k] = function () { if (E.memo) return f.apply(this, arguments); E.memo = new Map(); try { return f.apply(this, arguments); } finally { E.memo = null; } };
   }
@@ -2533,10 +2572,15 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     const need = O.CLASS_SIZE - list.length, bands = shuffle(Array.from({ length: need }, (_, i) => i % 3));
     for (let i = 0; i < need; i++) list.push({ name: E.uniqueName(st), ...O.fillerSpread(bands[i]), creator: null });
     const cls = list.map(x => E.newPlayer(st, x, { name: x.name, team: 'POOL', drafted: st.season + 1, creator: x.creator }));
+    // Player career, draft-prospect start: your ball joins this class (no brain to train; scouts value it by its DA and
+    // later its combine games).
+    if (BBL.C && BBL.C.joinClass) BBL.C.joinClass(st, cls, list);
+    const brains = cls.filter(p => !p.career);
     ctx.progress && ctx.progress('Training the draft class', 0);
-    const retrained = await E.trainAll(st, ctx, cls, 'Training the draft class');
+    const retrained = await E.trainAll(st, ctx, brains, 'Training the draft class');
     const anchors = Object.values(st.players).filter(p => T12.includes(p.team) && p.r != null);
-    await E.rate(st, ctx, cls, anchors, 130, 'Valuing the draft class');
+    await E.rate(st, ctx, brains, anchors, 130, 'Valuing the draft class');
+    if (BBL.C && BBL.C.rate) BBL.C.rate(st);
     // Combine: the class is split into teams of 3; each team plays 3 games against 3 different teams
     // (three rounds of random pairings with no repeat opponents).
     const teams = []; const sh = shuffle(cls);
@@ -2558,8 +2602,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
       home: 'C1', away: 'C2', L: { home: teams[a].map(p => p.id), away: teams[b].map(p => p.id) }, combine: true })));
     for (const [i, tm] of teams.entries()) for (const p of tm) p.combineTeam = i + 1;
     for (const g of games) { g.seed = (rnd() * 2 ** 32) >>> 0; g.N = g.L.home.concat(g.L.away).map(id => st.players[id].num || 0); }
-    const out = await ctx.pool.run('game', games.map(g => ({ a: g.L.home.map(id => E.cfg(st.players[id])), b: g.L.away.map(id => E.cfg(st.players[id])), seed: g.seed })), 1,
-      (d, n) => ctx.progress && ctx.progress('Playing combine games', d / n));
+    const out = await E.playOut(st, ctx, games, 'Playing combine games');   // a career prospect plays his combine games live
     games.forEach((g, i) => {
       const r = out[i], w = r.winner == null ? 1 : r.winner;
       g.played = true; g.simv = BBL.SIM_VERSION; g.winnerSide = w; g.margin = Math.max(1, r.left[w]);
@@ -2568,6 +2611,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     });
     st.combine = games;
     st.classIds = cls.map(p => p.id);
+    if (BBL.C && BBL.C.rate) BBL.C.rate(st);   // the career prospect's value after his combine games
     // Pick value curve from this class.
     const sorted = cls.map(p => p.r).sort((a, b) => b - a);
     st.pickCurve = Array.from({ length: 48 }, (_, i) => sorted[Math.min(i, sorted.length - 1)]);
@@ -2630,6 +2674,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     if (!p || p.team !== 'POOL') return 'That player is not available.';
     if (s.round === 1 && s.slot === 1 && s.owner === st.userTeam) (st.ach ??= {}).r1p1 = true;   // achievement: Optimistic
     p.team = s.owner; p.draftedBy = s.owner; p.num = E.freeNum(st, s.owner); s.pick = pid;
+    p.pick = { round: s.round, slot: s.slot, overall: st.draft.idx + 1, via: s.owner !== s.orig ? s.orig : null };   // where he went (shown on a career's Home)
     E.news(st, `Draft R${s.round}.${String(s.slot).padStart(2, '0')}: ${D.NAME[s.owner]}${s.owner !== s.orig ? ` (via ${D.MONTH[s.orig]})` : ''} select ${p.name} (S${p.spe}/X${p.dex}/A${p.agi}).`, 'draft');
     st.draft.idx++;
     return null;
@@ -2716,8 +2761,10 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     st.phase = 'off-finalize';
   };
   O.newSeason = async function (st, ctx) {
-    if (E.roster(st, st.userTeam).length > 10) return 'Your roster must be at most 10 players.';
-    if (E.roster(st, st.userTeam).length < 3) return 'You need at least 3 players.';
+    if (!st.career) {   // a player career has no team of yours
+      if (E.roster(st, st.userTeam).length > 10) return 'Your roster must be at most 10 players.';
+      if (E.roster(st, st.userTeam).length < 3) return 'You need at least 3 players.';
+    }
     for (const t of T12) M.releaseToTen(st, t);
     st.archive = st.archive || {};
     st.archive[st.season] = { games: st.games, series: (st.playoffs && st.playoffs.done) || [], combine: st.combine || [], scrim: (st.scrim && st.scrim.games) || [], scrimStats: (st.scrim && st.scrim.stats) || {}, brk: st.brk && st.brk.season === st.season ? st.brk : null };
@@ -2734,6 +2781,487 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     M.startPreseason(st);
     return null;
   };
+})();
+
+// ---- career.js ----
+// Player career mode: you are one ball in the league, steered live in every game you're in. The 12 league teams (and
+// Month 13) are all run by AI coaches; your team's coach decides whether you play. st.userTeam is 'NONE' (no team of
+// yours), st.career holds your career. Step 2 of the plan: creation (start on a Season 1 team or as a draft prospect),
+// live games in every phase, your value to coaches from your stats + scouted DA, trade requests, the career Home.
+(function () {
+  const D = BBL.D, E = BBL.E, M = BBL.M, O = BBL.O, C = BBL.C = {};
+  const T12 = D.TEAMS;
+  C.DA_START = 8.5;     // true DA of a new player's ball (shown 9.0: career balls show true + E.CAREER_DA_SHOW)
+  C.DA_BEST = 3.5;      // the tightest a career can ever reach (shown 4.0)
+  C.STAT_TOTAL = 120;   // Speed + Dexterity (no Agility: it only shapes a brain, and yours has none)
+  C.REQ_MAX = 3;        // trade requests per season, before the deadline, at most one a week
+
+  C.on = st => !!(st && st.career);
+  C.player = st => st && st.career && st.career.pid ? st.players[st.career.pid] : null;
+  C.team = st => { const p = C.player(st); return p && D.ALL.includes(p.team) ? p.team : null; };
+  C.retired = st => { const p = C.player(st); return !!p && p.team === 'RET'; };
+
+  C.check = o => {
+    const name = String(o.name || '').trim().replace(/\s+/g, ' '), spe = Math.round(+o.spe), dex = Math.round(+o.dex);
+    if (!name || name.length > 32) return 'Give your player a name (up to 32 characters).';
+    if (![spe, dex].every(x => x >= 0 && x <= 100)) return 'Speed and Dexterity must each be between 0 and 100.';
+    if (spe + dex !== C.STAT_TOTAL) return `Speed and Dexterity must add up to exactly ${C.STAT_TOTAL}.`;
+    if (o.start === 'team' && !T12.includes(o.team)) return 'Pick the team you start on.';
+    return null;
+  };
+
+  // A new career: a normal league (every team AI-run), then you join a Season 1 roster or wait for the Season 1 draft.
+  C.create = async function (ctx, o) {
+    const st = await E.newLeague(ctx, { userTeam: 'NONE', userName: String(o.name).trim(), difficulty: o.difficulty });
+    st.career = { name: String(o.name).trim().replace(/\s+/g, ' '), spe: Math.round(+o.spe), dex: Math.round(+o.dex), start: o.start, team0: o.team || null,
+      da: C.DA_START, pid: null, req: {}, created: Date.now() };
+    if (st.names[st.career.name]) st.career.name += ' Jr.';
+    st.names[st.career.name] = 1;
+    if (o.start === 'team') C.join(st, o.team, 1);
+    else E.mail(st, `You're a draft prospect. Season 1 plays out without you; then you'll play your combine games, and the teams draft for Season 2.`, { kind: 'news' });
+    return st;
+  };
+  function makeBall(st, team, drafted) {
+    const c = st.career, p = E.newPlayer(st, { spe: c.spe, dex: c.dex, agi: 0 }, { name: c.name, team, drafted });
+    p.career = true; p.daEq = c.da; p.tape = 0;
+    c.pid = p.id;
+    return p;
+  }
+  // Season 1 start: you join your chosen team; it lets its least valuable player go to make room.
+  C.join = function (st, team, drafted) {
+    const p = makeBall(st, team, drafted);
+    p.draftedBy = team; p.num = E.freeNum(st, team);
+    const others = E.roster(st, team).filter(x => x !== p);
+    if (others.length >= 10) { const V = E.Vv(st, team), cut = others.sort((a, b) => V(a) - V(b))[0]; cut.team = 'FA'; cut.draftedBy = null; E.news(st, `${D.NAME[team]} released ${cut.name} to make room for ${p.name}.`, 'move'); }
+    C.rate(st);
+    E.mail(st, `Welcome to the ${D.NAME[team]}, ${p.name}! Coach ${E.coachName(st, team)} decides each week whether you're in the lineup, from how you've been playing and how sharply you turn.`, { kind: 'news' });
+    E.news(st, `${D.NAME[team]} sign ${p.name}.`, 'move');
+  };
+  // Draft-prospect start: you're one of the next class (called from O.runCombine).
+  C.joinClass = function (st, cls, list) {
+    if (!st.career || st.career.pid) return;
+    const c = st.career, x = cls[cls.length - 1];   // replace one filler with you
+    delete st.names[x.name]; x.name = c.name; x.spe = c.spe; x.dex = c.dex; x.agi = 0; x.career = true; x.daEq = c.da; x.tape = 0; x.brain = null;
+    c.pid = x.id;
+    E.mail(st, `Combine time: you're in the Season ${st.season + 1} draft class. Play well — teams draft from what they've seen.`, { kind: 'news' });
+  };
+
+  // Your value to every coach: a ball with your DA, Speed and Dex (like the league's players nearest to you), adjusted
+  // by your Playerscore per game against the league average once you have games. p.r feeds the usual scouting (E.Rv:
+  // each coach sees it with its own error, shrinking with game tape) and valuation (E.Vv adds your scouted DA).
+  C.rate = function (st) {
+    const p = C.player(st); if (!p) return;
+    p.daEq = st.career.da;
+    const pool = Object.values(st.players).filter(q => q !== p && q.brain && q.r != null && isFinite(q.daEq) && D.ALL.concat(['FA']).includes(q.team));
+    const dist = q => Math.abs(q.daEq - p.daEq) * 1.2 + Math.abs(q.spe - p.spe) / 25 + Math.abs(q.dex - p.dex) / 40;
+    const near = pool.sort((a, b) => dist(a) - dist(b)).slice(0, 15);
+    const base = near.length ? near.reduce((s, q) => s + q.r, 0) / near.length : 0;
+    // Performance: this season (plus last season while this one is young; combine games before your first season).
+    const S = st.season, games = [], add = s => { if (s && (s.gp || s.po)) games.push(s); };
+    add(p.seasons[S]); if ((p.seasons[S]?.gp || 0) < 10) add(p.seasons[S - 1]);
+    let gp = 0, ps = 0; for (const s of games) { gp += (s.gp || 0) + (s.po || 0); ps += (s.ps || 0) + ((s.P && s.P.ps) || 0); }
+    if (!gp && p.combine) { gp = p.combine.gp; ps = p.combine.ps; }
+    const lg = Object.values(st.players).filter(q => q !== p && D.ALL.includes(q.team) && (q.seasons[S]?.gp || 0) >= 4).map(q => q.seasons[S].ps / q.seasons[S].gp);
+    const avg = lg.length ? lg.reduce((a, c) => a + c, 0) / lg.length : 0.3;
+    const perf = gp ? 40 * (ps / gp - avg) * Math.min(1, gp / 10) : 0;
+    p.r = Math.round((base + Math.max(-25, Math.min(40, perf))) * 10) / 10;
+    st.career.rBase = Math.round(base * 10) / 10; st.career.rPerf = Math.round(perf * 10) / 10;
+  };
+
+  /* ---------------- Live games: inputs are recorded so replays are exact ----------------
+     Each time the sim asks your ball how to turn, the answer (−1…1) is stored in steps of 0.01, one character each
+     (g.inp). A replay re-runs the game from its seed and feeds the same answers back in the same order. */
+  C.Q = 100;
+  C.recorder = fn => { let s = ''; const ctl = b => { const q = Math.round(Math.max(-1, Math.min(1, fn(b) || 0)) * C.Q); s += String.fromCharCode(q + 148); return q / C.Q; }; return { ctl, get: () => s }; };
+  C.replayCtl = inp => { let k = 0; return () => (k < inp.length ? inp.charCodeAt(k++) - 148 : 0) / C.Q; };
+  // The two lineups of a live game, as sim configs; your ball (st.career.pid) gets ctl.
+  C.teamsFor = (st, g, ctl) => ['home', 'away'].map(side => g.L[side].map(id => { const c = E.cfg(st.players[id]); if (id === st.career.pid) c.ctl = ctl; return c; }));
+  // Plays one game to the end with a given steering function (headless tests, and "sim my game" later).
+  C.autoPlay = function (st, g, fn) {
+    const rec = C.recorder(fn || (() => 0)), gen = E.core.liveTeams(C.teamsFor(st, g, rec.ctl), { unlucky: true, seed: g.seed });
+    let x; while (!(x = gen.next()).done);
+    g.inp = rec.get(); g.inpId = st.career.pid; g.inpDa = st.players[st.career.pid].daEq;
+    const r = x.value; delete r.frames; delete r.exits; return r;
+  };
+
+  /* ---------------- Your turning develops (the turn cap) ----------------
+     Your true DA starts at C.DA_START and only ever tightens, toward C.DA_BEST. Each game you play closes a share of
+     the gap: C.GROW_GAME plus more for a good game (Playerscore up to 1.5 counts). A regular-season week without a
+     game still helps a little (practice, C.GROW_PRACTICE). A busy starter gets close to the best over a full career;
+     a bench player improves slowly. */
+  C.GROW_GAME = 0.012; C.GROW_PS = 0.025; C.GROW_PRACTICE = 0.004;
+  C.tighten = (st, k) => { const c = st.career; c.da = Math.max(C.DA_BEST, c.da - (c.da - C.DA_BEST) * k); const p = C.player(st); if (p) p.daEq = Math.round(c.da * 1000) / 1000; };
+  C.grow = function (st, r) {
+    const c = st.career; if (!c || !c.pid) return;
+    const x = E.boxScore(r).find(b => b.id === c.pid); if (!x) return;
+    C.tighten(st, C.GROW_GAME + C.GROW_PS * Math.max(0, Math.min(1.5, x.ps)));
+    c.playedStep = true;
+  };
+
+  // Is this game one you play live? (Your ball is in one of its lineups.)
+  C.isLive = (st, g) => !!(st.career && st.career.pid && g.L && ((g.L.home || []).includes(st.career.pid) || (g.L.away || []).includes(st.career.pid)));
+  // "Sim games" (st.career.simGames, a Home setting): your games are simulated like any other, your ball steered by the
+  // sim's standard AI for a brainless ball (the typical BBL turning curve, as sharp as your DA allows).
+  E.isLiveGame = (st, g) => !!E.liveGames && C.isLive(st, g) && !st.career.simGames;
+  // A simulated game you played in still counts for your development and gets a briefing.
+  C.simmed = function (st, g, r) { C.grow(st, r); const b = C.brief ? C.brief(st, g, r) : null; if (b) st.career.lastBrief = { ...b, title: g.round || (g.week ? 'Week ' + g.week : 'Game') + ' (simulated)', season: st.season }; };
+
+  // Lite while you're not in the league yet (draft-prospect start: Season 1 plays out quickly without you).
+  C.waiting = st => !!(st.career && !st.career.pid);
+
+  // One step of the season or offseason (the career's "Continue"). Returns a short note.
+  C.step = async function (st, ctx) {
+    const p = st.phase;
+    const before = C.team(st), wk = p === 'regular';
+    if (st.career) st.career.playedStep = false;
+    let note = null;
+    if (p === 'preseason') { await M.playScrims(st, ctx, { auto: true }); note = 'Preseason done'; }
+    else if (p === 'regular') { const r = await M.playWeek(st, ctx, { auto: true }); note = `Week ${r.week} played`; }
+    else if (p === 'break') { await M.playBreak(st, ctx); note = 'All-Star break done'; }
+    else if (p === 'awards') { await M.startPostseason(st, ctx); note = 'Awards voted'; }
+    else if (p === 'playoff-pick') { E.startPlayoffs(st); note = 'Playoffs set'; }
+    else if (p === 'playoffs') { await M.playPlayoffRound(st, ctx, { auto: true }); note = st.phase === 'done' ? 'Superball played' : 'Playoff round played'; }
+    else if (p === 'done') { O.beginOffseason(st); note = 'Offseason begins'; }
+    else if (p === 'off-trade') { O.startProspects(st); note = 'Prospects created'; }
+    else if (p === 'off-prospects') { await O.runCombine(st, ctx); note = 'Combine done'; }
+    else if (p === 'off-combine' || p === 'off-draft') { if (p === 'off-combine') O.startDraft(st); while (O.draftUntilUser(st)) O.botPick(st); O.finishDraft(st); note = 'Draft done'; }
+    else if (p === 'off-saving') { if (!st.saving.done || !st.saving.done[st.userTeam]) (st.saving.done ??= {})[st.userTeam] = true; note = O.finishSaving(st) || 'Saving done'; }
+    else if (p === 'off-fa') { O.startFinalize(st); note = 'Free agency done'; }
+    else if (p === 'off-finalize') { note = (await O.newSeason(st, ctx)) || `Season ${st.season} begins`; }
+    else throw new Error('No career step for phase ' + p);
+    if (wk && C.team(st) && T12.includes(C.team(st)) && !st.career.playedStep) C.tighten(st, C.GROW_PRACTICE);   // a week of practice
+    C.afterStep(st, before);
+    return note;
+  };
+  // After every step: your value, and news about where you are.
+  C.afterStep = function (st, before) {
+    const pl = C.player(st); if (!pl) return;
+    const c = st.career; (c.daLog ??= {})[st.season] ??= c.da;   // your DA when each season (or your first part of it) began
+    C.rate(st);
+    const now = C.team(st);
+    if (now !== before) {
+      if (pl.team === 'RET') E.mail(st, `${pl.name} has retired. Thanks for the career!`, { kind: 'news' });
+      else if (!before && now) E.mail(st, `You're a ${D.NAME[now]} player${st.phase.startsWith('off') ? ` — drafted by the ${D.NAME[now]}` : ''}.`, { kind: 'news' });
+      else if (before && now) { E.mail(st, `You've been traded: you're now on the ${D.NAME[now]}.`, { kind: 'news' }); C.noteTrade(st, before, now); }
+      else if (before && pl.team === 'FA') E.mail(st, `The ${D.NAME[before]} let you go: you're a free agent.`, { kind: 'news' });
+    }
+  };
+
+  // Realistic chances for a bench player (loosened at the user's request):
+  //   preseason scrimmages: coaches try bench players out (C.TRY_SCRIM of a bench player's scrimmages);
+  //   regular season: a coach rotates in a player it rates in its top C.ROT_RANK for rest and matchups (C.TRY_ROT of
+  //   the games he'd otherwise sit; deeper on the bench, C.TRY_DEEP), and an eliminated team gives young players minutes (C.TRY_OUT of its games).
+  // Each time you replace the lineup's lowest-rated player in the coach's eyes.
+  C.TRY_SCRIM = 0.7; C.TRY_ROT = 0.25; C.ROT_RANK = 6; C.TRY_DEEP = 0.1; C.TRY_OUT = 0.7;
+  C.tryouts = function (st, games, kind) {
+    const pl = C.player(st), t = C.team(st); if (!pl || !t) return;
+    const out = kind === 'week' && st.teams[t] && st.teams[t].elimW != null;
+    const R = E.Rv(st, t), rank = E.roster(st, t).sort((a, b) => R(b) - R(a)).indexOf(pl) + 1;
+    const chance = kind === 'scrim' ? C.TRY_SCRIM : out ? C.TRY_OUT : rank <= C.ROT_RANK ? C.TRY_ROT : C.TRY_DEEP;
+    if (!chance) return;
+    for (const g of games) {
+      if (g.played || !g.L || (g.home !== t && g.away !== t) || C.isLive(st, g)) continue;
+      const side = g.home === t ? 'home' : 'away', L = g.L[side]; if (!L || Math.random() >= chance) continue;
+      const worst = L.slice().sort((a, b) => R(st.players[a]) - R(st.players[b]))[0];
+      g.L[side] = L.map(id => id === worst ? pl.id : id);
+      (g.why ??= {})[side] = kind === 'scrim' ? 'preseason tryout' : out ? 'young players get minutes (eliminated)' : 'rotation: the coach gives you a run';
+    }
+  };
+  /* ---------------- Traded: the pop-up ----------------
+     When you change teams in a trade, st.career.popup holds the full trade and a welcome from your new coach (with
+     where you stand on the new roster); the UI shows it once. Lines are original to BBL Manager. */
+  C.WELCOME = {
+    open: ["Welcome aboard, {me}.", "Glad to have you, {me}.", "{me}! Come on in.", "Welcome to the {team}, {me}.", "Good to finally have you here, {me}.", "There you are, {me}. Welcome."],
+    top: ["We made this trade because we think you can be the best ball on this roster. Right now, you are.", "You walk in as our number one. We built this deal around you.", "I have you at the top of our depth chart. Play like it."],
+    high: ["You come in at #{rank} on our roster. That means minutes, starting now.", "I see you as #{rank} here. You'll be in the lineup plenty.", "You slot in at #{rank}. We need you to contribute right away."],
+    mid: ["You start at #{rank} on our roster. Earn your way up and the minutes follow.", "Right now I have you #{rank}. Show me something in practice and that changes.", "You're #{rank} on the depth chart for now. Nothing here is permanent."],
+    low: ["You start near the bottom, at #{rank}. Work hard and you'll get your chances.", "I'll be honest: you're #{rank} on our roster today. Prove me wrong.", "You come in at #{rank}. Be ready when your number gets called."],
+    close: ["Let's get to work.", "See you at practice.", "Your locker's ready.", "Let's win some games.", "Don't make me regret it.", "Happy to have you."],
+  };
+  C.noteTrade = function (st, from, to) {
+    const pl = C.player(st), pid = pl.id;
+    const rec = st.tradeLog.slice().reverse().find(x => [x.a, x.b].includes(to) && [x.a, x.b].includes(from) && x.aGets.concat(x.bGets).some(a => a.p === pid));
+    const side = (team, gets) => `${D.NAME[team]} get ${M.descr(st, gets.map(a => M.live(st, a)).filter(a => a.p || a.k)) || 'nothing'}`;
+    const V = E.Vv(st, to), ros = E.roster(st, to), rank = ros.map(x => ({ x, v: V(x) })).sort((a, b) => b.v - a.v).findIndex(o => o.x === pl) + 1;
+    const pickL = a => a[Math.floor(Math.random() * a.length)];
+    const tier = rank === 1 ? 'top' : rank <= 3 ? 'high' : rank <= 6 ? 'mid' : 'low', W = C.WELCOME;
+    const fill = x => x.replace(/\{me\}/g, pl.name.split(' ')[0]).replace(/\{team\}/g, D.NAME[to]).replace(/\{rank\}/g, rank);
+    st.career.popup = { from, to, season: st.season, phase: st.phase, week: st.week, rank, size: ros.length, coach: E.coachName(st, to), title: (E.coachOf(st, to) || {}).title || '',
+      trade: rec ? [side(rec.a, rec.aGets), side(rec.b, rec.bGets)] : [`You moved from the ${D.NAME[from]} to the ${D.NAME[to]}.`],
+      welcome: [pickL(W.open), pickL(W[tier]), pickL(W.close)].map(fill).join(' ') };
+  };
+
+  // Your playing time: share of your team's games this season you were in the lineup for.
+  C.playingTime = function (st) {
+    const pl = C.player(st), t = C.team(st); if (!pl || !t) return null;
+    const gs = st.games.filter(g => g.played && (g.home === t || g.away === t) && g.L);
+    const mine = gs.filter(g => C.isLive(st, g)).length;
+    return { games: gs.length, played: mine, share: gs.length ? mine / gs.length : 0 };
+  };
+
+  /* ---------------- Retirement and what comes next ----------------
+     You retire like anyone else (age 5, or after a legacy season if your team spends its legacy save on you), or by
+     choice in the offseason before the saving step ("Retire now"). Then: (a) coach a league team of your choice under
+     one of your players' names (the save becomes a normal coaching save from there), or (b) create a new player for the
+     next draft (another career in the same save). st.careers keeps every finished career. */
+  C.RETIRE_PHASES = ['done', 'off-trade', 'off-prospects', 'off-combine', 'off-draft'];
+  C.canRetire = st => { const p = C.player(st); return !!p && p.team !== 'RET' && C.RETIRE_PHASES.includes(st.phase); };
+  C.retireNow = function (st) {
+    const p = C.player(st); if (!C.canRetire(st)) return 'You can retire in the offseason, before the saving step.';
+    const t = C.team(st); p.team = 'RET'; p.retiredByChoice = st.season;
+    E.news(st, `${p.name}${t ? ` (${D.NAME[t]})` : ''} retired.`, 'move');
+    E.mail(st, `${p.name} has retired. Thanks for the career!`, { kind: 'news' });
+    return null;
+  };
+  // Every ball you've played as in this save (finished careers first, then the current one).
+  C.pastPlayers = st => (st.careers || []).map(c => c.pid).concat(st.career && st.career.pid ? [st.career.pid] : []).filter((id, i, a) => id && a.indexOf(id) === i).map(id => st.players[id]).filter(Boolean);
+  const archive = st => { const c = st.career; (st.careers ??= []).push({ name: c.name, pid: c.pid, start: c.start, da: c.da, ended: st.season }); };
+  // (a) Become the coach of team t, named after player pid (one of your players).
+  C.toCoach = function (st, t, pid) {
+    if (!C.retired(st)) return 'Retire first.';
+    if (!T12.includes(t)) return 'Pick a league team.';
+    const pl = st.players[pid]; if (!pl || !C.pastPlayers(st).includes(pl)) return 'Pick one of your players.';
+    const old = st.teams[t].coach, oldName = E.coachName(st, t);
+    if (old && old !== 'founder' && old !== 'human') (st.unusedCoaches ??= []).push(old);
+    archive(st);
+    st.teams[t].coach = 'human'; st.teams[t].coachName = null;
+    st.userTeam = t; st.userName = pl.name; st.formerPlayer = pid;
+    if (st.userProspects == null) st.userProspects = 0;
+    if (st.saving && st.saving.done) st.saving.done[t] = true;
+    delete st.career;
+    E.bind(st);
+    E.news(st, `${pl.name} replaces ${oldName} as coach of the ${D.NAME[t]}.`, 'coach');
+    E.mail(st, `You're the new coach of the ${D.NAME[t]}, Coach ${pl.name}. From here on this is a normal coaching save.`, { kind: 'news' });
+    return null;
+  };
+  // (b) Start over as a new player in the next draft.
+  C.again = function (st, o) {
+    if (!C.retired(st)) return 'Retire first.';
+    const e = C.check({ ...o, start: 'draft' }); if (e) return e;
+    let name = String(o.name).trim().replace(/\s+/g, ' ');
+    if (st.names[name]) return 'That name is taken.';
+    archive(st);
+    st.career = { name, spe: Math.round(+o.spe), dex: Math.round(+o.dex), start: 'draft', team0: null, da: C.DA_START, pid: null, req: {}, created: Date.now() };
+    st.names[name] = 1;
+    E.mail(st, `New career: ${name} enters the next draft. Until then the league plays on without you (quickly).`, { kind: 'news' });
+    return null;
+  };
+
+  /* ---------------- Trade requests ---------------- */
+  // Up to C.REQ_MAX a season, at most one a week, only while the trade window is open before the deadline. The chance
+  // depends on your situation: unhappy with playing time = likelier; your team's star = less likely; never below 20%.
+  C.reqState = st => { const r = st.career.req || {}; return r.season === st.season ? r : { season: st.season, n: 0, last: null }; };
+  C.canRequest = function (st) {
+    const t = C.team(st); if (!t) return 'You need to be on a team.';
+    if (!T12.includes(t)) return 'Your team is outside the league: no trades there.';
+    if (!M.tradeOpen(st)) return 'The trade window is closed.';
+    if (st.phase === 'regular' && st.week > D.TRADE_DEADLINE_WEEK) return 'The trade deadline has passed.';
+    const r = C.reqState(st);
+    if (r.n >= C.REQ_MAX) return `You've used all ${C.REQ_MAX} trade requests this season.`;
+    if (r.last === M.weekOrd(st)) return 'One trade request a week: try again next week.';
+    return null;
+  };
+  C.requestChance = function (st) {
+    const t = C.team(st), pl = C.player(st), pt = C.playingTime(st) || { share: 1, games: 0 };
+    const V = E.Vv(st, t), ranked = E.roster(st, t).map(p => ({ p, v: V(p) })).sort((a, b) => b.v - a.v), rank = ranked.findIndex(x => x.p === pl) + 1;
+    let ch = 0.35;
+    if (pt.games >= 3) ch += 0.5 * (1 - Math.min(1, pt.share / 0.6));   // unhappy with playing time
+    if (rank === 1) ch -= 0.25; else if (rank <= 3) ch -= 0.1; else if (rank >= 7) ch += 0.1;
+    return Math.max(0.2, Math.min(0.95, ch));
+  };
+  C.requestTrade = function (st) {
+    const err = C.canRequest(st); if (err) return { ok: false, text: err };
+    const r = C.reqState(st); r.n++; r.last = M.weekOrd(st); st.career.req = r;
+    const t = C.team(st), coach = E.coachName(st, t), ch = C.requestChance(st);
+    if (Math.random() >= ch) { E.mail(st, `You asked the ${D.NAME[t]} for a trade. Coach ${coach} said no.`, { kind: 'news' }); return { ok: false, text: `Coach ${coach} turned down your request (${C.REQ_MAX - r.n} left this season).` }; }
+    const res = M.tradeAway(st, C.player(st));
+    if (!res) { E.mail(st, `Coach ${coach} agreed to trade you, but no team made an offer this week.`, { kind: 'news' }); return { ok: false, text: `Coach ${coach} agreed to shop you, but no team made an acceptable offer this week (${C.REQ_MAX - r.n} requests left).` }; }
+    C.afterStep(st, t);
+    return { ok: true, text: `Request granted: you've been traded to the ${D.NAME[res.to]} (${D.NAME[t]} got ${res.got}).` };
+  };
+})();
+
+// ---- briefing.js ----
+// Player career: the coach's post-game briefing after every game you play. Lines are picked to fit the game: the
+// result, how your Playerscore went, and anything notable (KOs, assists, clutch, a team KO, rebounds and saves, how
+// long you lasted). {me} = your first name, {opp} = the other team. All lines are original to BBL Manager.
+(function () {
+  const E = BBL.E, D = BBL.D, C = BBL.C;
+  const B = C.BRIEF = {
+    win: [
+      'Good win. Let\'s talk about it.',
+      'That\'s one in the win column, {me}.',
+      'We beat {opp}. Sit down a second.',
+      'Nice result out there. Here\'s what I saw.',
+      'A win\'s a win. Now, about you.',
+      'The room\'s happy. Let me tell you why I am, or am not.',
+      '{opp} won\'t enjoy watching that tape.',
+      'We got it done today.',
+    ],
+    loss: [
+      'Tough one against {opp}.',
+      'We dropped that one. Let\'s be honest about it.',
+      'Not the result we wanted, {me}.',
+      'Losses happen. What matters is what we take from it.',
+      '{opp} were better today. Here\'s my take on your part.',
+      'Shake it off, but don\'t forget it.',
+      'That one stings. Let\'s go through it.',
+      'Quiet bus ride after that one.',
+    ],
+    monster: [
+      'That might be the best game I\'ve seen from anybody this year.',
+      'You took over. Every time I looked up, you were in the middle of it.',
+      'I\'m putting that one on the projector for the whole team.',
+      'You played like the best ball in the ring, because you were.',
+      'If that\'s what you\'ve got in you, the lineup decisions get very easy.',
+      'Scouts from every team just circled your name.',
+      'Honestly? I didn\'t draw that up. You just did it.',
+    ],
+    great: [
+      'Big game. You were a problem for them all night.',
+      'That\'s the version of you I want every week.',
+      'You made things happen instead of waiting for them.',
+      'Sharp, aggressive, smart. Exactly right.',
+      'You earned more minutes with that one.',
+      'Their coach is going to have to plan around you now.',
+      'You turned when it mattered and hit what you aimed at.',
+      'Really strong. Keep that edge.',
+    ],
+    good: [
+      'Good work. You were a positive every minute you were out there.',
+      'Solid contribution. That\'s how you stay in the lineup.',
+      'You did your job and a bit more.',
+      'I liked your decisions. Not flashy, just right.',
+      'That was a quietly good game. I noticed.',
+      'You\'re starting to look comfortable out there.',
+      'Clean game. Build on it.',
+      'That\'s a performance I can trust.',
+    ],
+    solid: [
+      'Steady. Nothing wrong, but I know there\'s more.',
+      'You held your own. Next step is taking over a stretch.',
+      'Respectable. Now let\'s find you a highlight.',
+      'You didn\'t hurt us. I want you to start hurting them.',
+      'Fine game. Fine isn\'t the ceiling.',
+      'You stayed out of trouble. Next time, go cause some.',
+      'A workmanlike shift. I\'ll take it.',
+      'Decent. Your positioning was better than your finishing.',
+    ],
+    quiet: [
+      'You were out there, but I barely saw you.',
+      'Too passive. The ring rewards balls that go looking for contact.',
+      'I need you involved. Drifting around the edges won\'t cut it.',
+      'Not much good, not much bad. That\'s not enough.',
+      'You looked like you were waiting for permission. You have it.',
+      'Get in there. Make them deal with you.',
+      'A quiet one. Let\'s not make that a habit.',
+    ],
+    rough: [
+      'Rough day. You went out, and we needed you in the ring.',
+      'That one got away from you.',
+      'You were a step behind the play all game.',
+      'You chased when you should\'ve waited, and it cost you.',
+      'Not your night. Watch the tape and you\'ll see where it went wrong.',
+      'Too many risks near the opening. They punished it.',
+      'I\'ve seen you play better. Plenty better.',
+      'Short memory. Fix it in practice, then forget it.',
+    ],
+    disaster: [
+      'You knocked out one of our own. We can\'t have that.',
+      'Friendly fire. Know where your teammates are.',
+      'Watch the jersey colors. That one\'s on you.',
+      'A team KO changes a game. Ours, unfortunately.',
+      'I need you hitting them, not us.',
+      'That collision with your own teammate is going in the bloopers reel.',
+    ],
+    ko: [
+      'The knockouts were the highlight. You finish when you get the chance.',
+      'You sent balls flying out of that ring. Love it.',
+      'That\'s the finishing instinct I\'ve been asking for.',
+      'Every KO you get is one fewer thing I worry about.',
+      'You found the opening and drove them right through it.',
+    ],
+    ast: [
+      'Nice setup work. Your stun put that KO on a plate.',
+      'The assist won\'t make the headlines, but it won the exchange.',
+      'You softened them up and a teammate cashed in. That\'s teamwork.',
+      'I loved that stun into the finish. Do that again.',
+      'You made your teammates better today.',
+    ],
+    clt: [
+      'Last one standing and you still delivered. That\'s clutch.',
+      'With everyone else gone, you didn\'t blink.',
+      'Pressure doesn\'t seem to bother you. Good.',
+      'That late KO, alone in the ring? That\'s who I want out there at the end.',
+      'Clutch. No other word for it.',
+    ],
+    reb: [
+      'Great recovery at the opening. You were half out and came back.',
+      'You bounced off the edge of the opening and stayed alive. Smart touch.',
+      'That rebound saved your game.',
+      'You live dangerously near that opening, but you got back in.',
+    ],
+    sv: [
+      'That save was ridiculous. Both posts and still in the ring.',
+      'Off both ends of the opening and back in. I don\'t know how.',
+      'The save of the night, easily.',
+      'You escaped that one off both posts. Remarkable.',
+    ],
+    survived: [
+      'You never went out. Staying alive is half this game.',
+      'Still standing at the end. That\'s worth more than it looks.',
+      'You kept yourself in the ring the whole game. Good discipline.',
+      'Nobody could get you out today.',
+    ],
+    early: [
+      'You went out early. We played short-handed from there.',
+      'Too early an exit. Stay patient at the start.',
+      'The first minute matters. You gave it away.',
+      'Out before you got going. Slow down off the start.',
+    ],
+    up: [
+      'Keep it going.',
+      'More of this, please.',
+      'That\'s how you earn a bigger role.',
+      'Enjoy it tonight. Back to work tomorrow.',
+      'You\'re making my job easy.',
+    ],
+    push: [
+      'Back to work. You\'re better than this.',
+      'Next game is a fresh start. Use it.',
+      'Learn from it and move on.',
+      'Practice tomorrow. We\'ll fix it.',
+      'I still believe in you. Show me next time.',
+    ],
+  };
+  // Small seeded picker, so the same game always gets the same briefing.
+  const rng = seed => () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  // Returns { text, coach, line } for the game you just played (r: the game result, g: the game).
+  C.brief = function (st, g, r) {
+    const pid = st.career.pid, box = E.boxScore(r), x = box.find(b => b.id === pid); if (!x) return null;
+    const side = x.side, won = (r.winner == null ? 1 : r.winner) === side;
+    const t = C.team(st), coach = t ? E.coachName(st, t) : g.combine ? 'The combine scout' : 'Your coach';
+    const oppT = side === 0 ? g.away : g.home, opp = D.NAME[oppT] ? 'the ' + D.NAME[oppT] : g.combine ? 'the other combine team' : g.asg ? 'the other division' : 'them';
+    const me = st.players[pid].name.split(' ')[0];
+    const R = rng((g.seed || 1) ^ 0x5bd1e995);
+    const pick = a => a[Math.floor(R() * a.length)];
+    const fill = s => s.replace(/^\{opp\}/, opp[0].toUpperCase() + opp.slice(1)).replace(/\{me\}/g, me).replace(/\{opp\}/g, opp);
+    const k = r.kos.find(o => r.players[o.ball] && r.players[o.ball].id === pid), outEarly = k && k.frame < (r.countdown || 252) + 50 * 25;
+    const lvl = x.tko > 0 ? 'disaster' : x.ps >= 2.5 ? 'monster' : x.ps >= 1.5 ? 'great' : x.ps >= 0.75 ? 'good' : x.ps >= 0.25 ? 'solid' : x.ps > -0.25 && !x.fo ? 'quiet' : 'rough';
+    const notes = [];
+    if (x.clt > 0) notes.push('clt');
+    if (x.sv > 0) notes.push('sv');
+    if (x.ko >= 1 && lvl !== 'monster') notes.push('ko');
+    if (x.ast > 0) notes.push('ast');
+    if (x.reb > 0) notes.push('reb');
+    if (!x.fo) notes.push('survived'); else if (outEarly) notes.push('early');
+    const parts = [pick(won ? B.win : B.loss), pick(B[lvl])];
+    if (notes.length) parts.push(pick(B[notes[Math.floor(R() * Math.min(2, notes.length))]]));
+    parts.push(pick(['monster', 'great', 'good'].includes(lvl) ? B.up : lvl === 'solid' ? (won ? B.up : B.push) : B.push));
+    const line = `${x.ko} KO · ${x.ast} AST · ${x.tko} TKO · ${x.fo} FO · ${x.clt} CLT · ${x.reb} REB · ${x.sv} SV · ${x.ps.toFixed(2)} PS`;
+    return { text: parts.map(fill).join(' '), coach, line, won };
+  };
+  C.BRIEF_COUNT = Object.values(B).reduce((n, a) => n + a.length, 0);
 })();
 
 // ---- pool.js ----
@@ -2839,7 +3367,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     const s = data.stream().pipeThrough(new DecompressionStream('gzip'));
     return await new Response(s).text();
   }
-  const meta = st => ({ team: st.userTeam, name: st.userName, season: st.season, week: st.week, phase: st.phase, saved: Date.now() });
+  const meta = st => ({ team: st.career ? ((st.career.pid && st.players[st.career.pid] || {}).team || null) : st.userTeam, name: st.userName, career: !!st.career, season: st.season, week: st.week, phase: st.phase, saved: Date.now() });
   BBL.Store = {
     async list() { const d = await db(); return new Promise(res => { const out = []; const c = d.transaction(OS).objectStore(OS).openCursor(); c.onsuccess = () => { const cur = c.result; if (cur) { out.push({ slot: cur.key, ...cur.value.meta }); cur.continue(); } else res(out.sort((a, b) => b.saved - a.saved)); }; }); },
     async save(slot, st) { const data = await gzip(JSON.stringify(st)); await tx('readwrite', s => s.put({ meta: meta(st), data }, slot)); },
@@ -2878,7 +3406,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     // once by trying all 36 spawn orders against the recorded box score (g.So).
     const ids = g.L.home.concat(g.L.away);
     const simRun = So => {
-      const cfg = (id, i) => { const c = E.cfg(st.players[id]); const n = So ? So[i] : g.N ? g.N[i] : c.num; c.num = n || null; if (g.DX) c.dex = g.DX[i]; return c; };
+      const cfg = (id, i) => { const c = E.cfg(st.players[id]); const n = So ? So[i] : g.N ? g.N[i] : c.num; c.num = n || null; if (g.DX) c.dex = g.DX[i]; if (g.inp && id === g.inpId) { c.ctl = BBL.C.replayCtl(g.inp); if (g.inpDa != null) c.da = g.inpDa; } return c; };   // a career game: your recorded steering
       const r = core().runTeams([g.L.home.map((id, i) => cfg(id, i)), g.L.away.map((id, i) => cfg(id, i + 3))], { unlucky: true, seed: g.seed, record: true });
       return { r, box: E.boxScore(r) };
     };
@@ -3183,10 +3711,13 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     + `<div class="lv-stat ps ${prev && x.ps !== prev.ps ? 'up' : ''}"><b>${(x.ps || 0).toFixed(2)}</b><span>PS</span></div>`;
 
   // Plays one live game in the modal. g: { home: [cfg×3], away: [cfg×3], meId, hdr, label(id), again?, setup?, onEnd?(result) }.
+  // Career games also pass: seed (the game's), colors [home, away], record (your steering is recorded for replays),
+  // note (shown above the controls) and done(result, inputs) (called from the Continue button).
   P.live = function (g) {
     const { W, H, CX, CY, S, DPR } = R.GEO;
     show(`<div class="live"><canvas id="lv-c" width="${W * DPR}" height="${H * DPR}"></canvas>
       <div class="live-ui">
+        ${g.note ? `<div class="msg">${g.note}</div>` : ''}
         <div class="live-status" id="lv-status">Get ready…</div>
         <div class="lv-stats" id="lv-stats"></div>
         <div class="lv-box" id="lv-box"></div>
@@ -3199,15 +3730,17 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     // Input: while the pointer is held on the arena, the ball turns toward it (up to its fastest turn, set by its DA).
     let drag = null;
     const me = g.home.concat(g.away).find(x => x.id === g.meId);
-    me.ctl = ball => {
+    const steer = ball => {
       if (!drag) return 0;
       const err = wrap(Math.atan2(drag.y - ball.y, drag.x - ball.x) - ball.h) / D2R;   // degrees to turn to face the pointer
       return Math.max(-1, Math.min(1, err / Math.max(1, ball.maxTurn)));
     };
-    const gen = E.core.liveTeams([g.home, g.away], { unlucky: true, solo: !!g.solo, seed: (Math.random() * 2 ** 32) >>> 0 });
+    const rec = g.record ? BBL.C.recorder(steer) : null;
+    me.ctl = rec ? rec.ctl : steer;
+    const gen = E.core.liveTeams([g.home, g.away], { unlucky: true, solo: !!g.solo, seed: g.seed != null ? g.seed : (Math.random() * 2 ** 32) >>> 0 });
     const st0 = gen.next().value, live = st0.balls;
     const run = { frames: st0.frames, exits: st0.exits, countdown: 252, kos: st0.kos, events: st0.events, winner: null };
-    const col = side => side === 0 ? ['#2d6fd2', '#a9cbff', '#fff'] : ['#d9342b', '#ff9a94', '#fff'];
+    const col = side => (g.colors && g.colors[side]) || (side === 0 ? ['#2d6fd2', '#a9cbff', '#fff'] : ['#d9342b', '#ff9a94', '#fff']);
     const balls = live.map(b => ({ id: b.id, side: b.team, name: b.name, top: g.label ? g.label(b.id) : (b.id === g.meId ? 'YOU' : ''), bottom: b.num ? String(b.num) : '', col: col(b.team), out: null }));
     const mi = balls.findIndex(b => b.id === g.meId);
     const PV = { run, balls, feed: [], live: true, done: false };
@@ -3269,8 +3802,10 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
       const won = result.winner === balls[mi].side;
       let head = `<b>${g.home.length === 1 ? (won ? 'You won' : 'You lost') : won ? 'Your team won' : 'Your team lost'}</b>`;
       if (g.solo) { const t = Math.max(0, ((balls[mi].out || result.total) - run.countdown) / 50), best = P.prefs().soloBest || 0; if (t > best) P.savePrefs({ soloBest: t }); head = `<b>You lasted ${t.toFixed(1)} s</b> after the opening appeared${t > best ? (best ? ' (new best!)' : '') : ` (best ${best.toFixed(1)} s)`}`; }
-      $('lv-end').innerHTML = `<div class="msg ${g.solo ? '' : won ? 'good' : 'bad'}">${head}</div>
-        <div class="ctrl">${g.again ? '<button class="primary" id="lv-again">Play again</button>' : ''}${g.setup ? '<button id="lv-setup">Change setup</button>' : ''}</div>`;
+      const brief = g.briefing ? g.briefing(result) : '';
+      $('lv-end').innerHTML = `<div class="msg ${g.solo ? '' : won ? 'good' : 'bad'}">${head}</div>${brief}
+        <div class="ctrl">${g.done ? '<button class="primary" id="lv-done">Continue</button>' : ''}${g.again ? '<button class="primary" id="lv-again">Play again</button>' : ''}${g.setup ? '<button id="lv-setup">Change setup</button>' : ''}</div>`;
+      if (g.done) $('lv-done').onclick = callDone;
       if (g.again) $('lv-again').onclick = g.again;
       if (g.setup) $('lv-setup').onclick = g.setup;
       if (g.onEnd) g.onEnd(result, box);
@@ -3291,7 +3826,10 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     $('lv-pause').onclick = togglePause;
     // Out of the game: play the rest instantly and jump to the final whistle.
     $('lv-skip').onclick = () => { if (PV.done) return; while (step()); $('lv-skip').hidden = true; };
-    const cleanup = () => { cancelAnimationFrame(raf); window.removeEventListener('keydown', kd); };
+    // Career games always finish: closing the window mid-game plays the rest out at once (your ball unsteered).
+    let doneCalled = false;
+    function callDone() { if (doneCalled || !g.done) return; doneCalled = true; const r = { ...result }; delete r.frames; delete r.exits; g.done(r, rec ? rec.get() : null); }
+    const cleanup = () => { cancelAnimationFrame(raf); window.removeEventListener('keydown', kd); if (g.done && !doneCalled) { drag = null; if (!PV.done) while (step()); callDone(); } };
     if (R.stop) R.stop();
     R.stop = cleanup;
     paintStats(true);
@@ -3477,6 +4015,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     ['stats', 'Statsheet'], ['playoffs', 'Playoffs'], ['awards', 'Awards & All-Stars'], ['offseason', 'Offseason & draft'], ['league', 'League & coaches'], ['history', 'History'], ['saves', 'Saves']];
   function renderTop() {
     if (!st) { $('top').innerHTML = `<div class="logo">BBL <span>MANAGER</span></div>`; $('nav').innerHTML = ''; return; }
+    if (st.career) { renderTopCareer(); return; }
     const [label, act] = primary(), t = st.userTeam;
     $('top').innerHTML = `<div class="logo">BBL <span>MANAGER</span></div><div>${tname(t)} <span class="muted">· ${rec(t)}</span></div><div class="status">${phaseText()}</div><div class="spacer"></div>
       ${bg ? `<span class="tip" id="bg-note">${esc(bg.note)}…</span><button class="primary" disabled>Coaches are working…</button>` : label ? `<button class="primary" data-a="${act}">${label}</button>` : ''}`;
@@ -3619,7 +4158,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     return out;
   }
   function achCheck() {
-    if (!st || st.phase === 'fired' && !st.history.length || achHold || hiddenIds) return;
+    if (!st || st.career || st.phase === 'fired' && !st.history.length || achHold || hiddenIds) return;   // achievements are for coaching saves
     const have = achLoad(), now = achEarned(st), fresh = [];
     for (const k of now) if (!have[k]) { have[k] = { at: Date.now(), team: st.userTeam, coach: st.userName }; fresh.push(k); }
     if (ACH.filter(a => a[0] !== 'everlasting').every(a => have[a[0]]) && !have.everlasting) { have.everlasting = { at: Date.now(), team: st.userTeam, coach: st.userName }; fresh.push('everlasting'); }
@@ -3671,8 +4210,16 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
           ${CHALLENGES.map(chRow).join('')}</details>
         <button class="primary" data-a="newLeague" ${team || m13 ? '' : 'disabled'}>Create league</button>
         <p class="tip">Creating a league trains 250 players' brains — it takes about a minute. Everyone starts as a first-season player; there are no ratings, so scout them in the preseason scrimmages.</p></div>
+      <div class="card"><h2 style="margin-top:0">🎮 Player career</h2>
+        <p class="muted">Be one ball in the league instead of a coach. Every team is run by its AI coach, including yours: play well and you'll be in the lineup. You steer your ball live in every game you play.</p>
+        <p>Name <input id="cr-name" maxlength="32" placeholder="Your player's name"></p>
+        <p>Speed <input id="cr-spe" type="number" min="0" max="100" value="60" style="width:64px"> Dexterity <input id="cr-dex" type="number" min="0" max="100" value="60" style="width:64px"> <span class="tip">(must add up to 120)</span></p>
+        <p>Start <select id="cr-start"><option value="team">Season 1, on a team I pick</option><option value="draft">Draft prospect (Season 1 plays without me; I enter the draft)</option></select>
+          <select id="cr-team">${D.SLOTS.map(t => `<option value="${t}">${D.NAME[t]}</option>`).join('')}</select></p>
+        <p class="tip">You start with DA 9.0 and the difficulty set under New league. Creating the league takes about a minute.</p>
+        <button class="primary" data-a="newCareer">Start career</button></div>
       <div class="card"><h2 style="margin-top:0">Continue</h2>
-        ${saves.length ? `<table>${saves.map(s => `<tr><td>${tname(s.team)}</td><td>${esc(s.name)}</td><td>${s.phase === 'fired' ? '<span class="bad">Fired</span>' : `Season ${s.season}, ${s.phase === 'regular' ? 'week ' + s.week : O.PHASE_NAME[s.phase] || s.phase}`}</td><td class="muted">${new Date(s.saved).toLocaleString()}</td>
+        ${saves.length ? `<table>${saves.map(s => `<tr><td>${s.career ? '🎮 ' + (D.NAME[s.team] ? tname(s.team) : esc(s.team === 'RET' ? 'Retired' : s.team ? 'Free agent' : 'Prospect')) : tname(s.team)}</td><td>${esc(s.name)}${s.career ? ' <span class="tip">(player career)</span>' : ''}</td><td>${s.phase === 'fired' ? '<span class="bad">Fired</span>' : `Season ${s.season}, ${s.phase === 'regular' ? 'week ' + s.week : O.PHASE_NAME[s.phase] || s.phase}`}</td><td class="muted">${new Date(s.saved).toLocaleString()}</td>
           <td><button class="small primary" data-a="load" data-x="${esc(s.slot)}">Load</button> <button class="small" data-a="delSave" data-x="${esc(s.slot)}">Delete</button></td></tr>`).join('')}</table>` : '<p class="muted">No saved leagues yet.</p>'}
         <p><label><button data-a="importBtn">Import a save file…</button></label><input type="file" id="imp" accept=".bblsave,.json" style="display:none"></p>
         <p class="tip">Progress saves automatically in this browser after every action. Export a save file to back it up or move it to another computer.</p></div></div>`;
@@ -3697,6 +4244,7 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     return `<p class="tip">Difficulty: ${E.diff(st).name}${on.length ? ` · Challenges: ${on.map(k => { const c = CHALLENGES.find(x => x[0] === k); return c ? c[1] + (c[3] ? ' ' + st.challenges[k] : '') : k; }).join(' · ')}` : ''}</p>`;
   }
   V.home = () => {
+    if (st.career) return V.careerHome();
     const t = st.userTeam, tab = E.standings(st);
     const pend = st.offers.filter(o => o.status === 'pending' && o.to === t).length;
     const games = ['regular', 'playoffs', 'preseason', 'break'].includes(st.phase) ? M.userGames(st) : [];
@@ -3723,6 +4271,155 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     return D.DIVS.map(d => `<h3>${d} <span class="muted" style="font-weight:400">· ${E.divWins(tab, D.TEAMS.find(t => D.DIV[t] === d))} division wins</span></h3><table>${E.order(tab, D.TEAMS.filter(t => D.DIV[t] === d)).map(t => `<tr class="${t === st.userTeam ? 'mine' : ''}"><td>${tname(t, 1)}</td><td class="num">${tab[t].w}-${tab[t].l}</td><td class="num">${sgn(tab[t].pf - tab[t].pa)}</td></tr>`).join('')}</table>`).join('')
       + `<p class="tip">Outside the league: ${tname(st.out)}</p>`;
   }
+
+  /* ---------------- Player career ---------------- */
+  // You're one ball (BBL.C): every team is AI-run; "Continue" plays the next step, and any game your coach puts you in
+  // is played live (drag to steer). The career has its own top bar, nav and Home.
+  const Cc = () => BBL.C;
+  function careerPrimary() {
+    const p = st.phase, C = Cc();
+    if (C.retired(st)) return ['', ''];
+    if (C.waiting(st) && p !== 'off-prospects') return ['Sim to your draft combine', 'careerToCombine'];
+    if (p === 'off-prospects') return [C.player(st) ? 'Run the draft combine' : 'Play your combine games', 'careerStep'];
+    const L = { preseason: 'Play the preseason', regular: `Play week ${st.week}`, break: 'Play the All-Star break', awards: 'Award voting → playoffs', 'playoff-pick': 'Set the playoffs',
+      playoffs: 'Play the next playoff games', done: 'Begin the offseason', 'off-trade': 'Next: prospects', 'off-combine': 'Next: the draft', 'off-draft': 'Next: the draft',
+      'off-saving': 'Next: free agency', 'off-fa': 'Next: finalize rosters', 'off-finalize': `Start Season ${st.season + 1}` };
+    return [L[p] || 'Continue', 'careerStep'];
+  }
+  function careerWhere() {
+    const C = Cc(), p = C.player(st);
+    if (!p) return '<span class="muted">Draft prospect</span>';
+    return p.team === 'RET' ? '<span class="muted">Retired</span>' : D.NAME[p.team] ? `${tname(p.team)} <span class="muted">· ${rec(p.team)}</span>` : p.team === 'POOL' ? '<span class="muted">In the draft</span>' : '<span class="muted">Free agent</span>';
+  }
+  function renderTopCareer() {
+    const [label, act] = careerPrimary();
+    $('top').innerHTML = `<div class="logo">BBL <span>MANAGER</span></div><div>🎮 <b>${esc(st.career.name)}</b> · ${careerWhere()}</div><div class="status">${phaseText()}</div><div class="spacer"></div>
+      ${label ? `<button class="primary" data-a="${act}">${label}</button>` : ''}`;
+    const unread = st.inbox.filter(m => !m.read && m.kind !== 'offer').length;
+    $('nav').innerHTML = CAREER_NAV.map(([k, l]) => `<button class="${view === k ? 'on' : ''}" data-a="view" data-x="${k}"><span>${l}</span>${k === 'home' && unread ? `<span class="badge">${unread}</span>` : ''}</button>`).join('');
+  }
+  const CAREER_NAV = [['home', 'Home'], ['team', 'Team'], ['schedule', 'Schedule & results'], ['standings', 'Standings'], ['stats', 'Statsheet'], ['playoffs', 'Playoffs'],
+    ['awards', 'Awards & All-Stars'], ['offseason', 'Offseason & draft'], ['league', 'League & coaches'], ['history', 'History'], ['saves', 'Saves']];
+  // Live games: called by the engine (E.liveGames) whenever your ball is in a lineup. One game at a time, in the modal.
+  E.liveGames = async (state, games) => {
+    const out = [];
+    for (const g of games) out.push(await playCareerGame(g));
+    return out;
+  };
+  function playCareerGame(g) {
+    const C = Cc(), pid = st.career.pid, h = hdrFor(g);
+    const [home, away] = C.teamsFor(st, g, null);
+    const team = side => g.combine || g.asg ? null : g[side === 0 ? 'home' : 'away'];
+    const colOf = side => { const t = team(side); return t && D.COLOR[t] ? D.COLOR[t] : null; };
+    const label = id => { if (id === pid) return 'YOU'; const sd = g.L.home.includes(id) ? 0 : 1, t = team(sd); return g.asg ? (D.ABBR[st.players[id].team] || '') : t ? D.ABBR[t] : (sd === 0 ? h.homeLabel : h.awayLabel); };
+    const mySide = g.L.home.includes(pid) ? 'home' : 'away', why = g.why && g.why[mySide];
+    const ov = $('overlay').style.display; hideOverlay();
+    return new Promise(res => BBL.Play.live({ home, away, meId: pid, seed: g.seed, hdr: h, label, colors: [colOf(0), colOf(1)], record: true,
+      note: `<b>${esc(h.title || gameLabel(g))}</b>${why ? ` <span class="tip">(${esc(why)})</span>` : ''}`,
+      briefing: r => { const b = C.brief(st, g, r); if (!b) return ''; st.career.lastBrief = { ...b, title: h.title || gameLabel(g), season: st.season }; return briefHtml(st.career.lastBrief); },
+      done: (r, inp) => { g.inp = inp; g.inpId = pid; g.inpDa = st.players[pid].daEq; closeModal(); if (ov === 'flex') overlay('Finishing up', 0.9); res(r); } }));
+  }
+  V.careerHome = () => {
+    const C = Cc(), p = C.player(st), c = st.career, t = C.team(st);
+    for (const m of st.inbox.slice(0, 20)) m.read = true;
+    const prefs = BBL.Play.prefs();
+    const simSel = `<p>Your games: <select data-ch="careerSim"><option value="0" ${c.simGames ? '' : 'selected'}>Play them live (you steer)</option><option value="1" ${c.simGames ? 'selected' : ''}>Sim them (the AI plays as you)</option></select></p><p class="tip">Simmed games use the sim's standard AI for your ball, as sharp as your DA allows. They still count for your stats, development and briefings.</p>`;
+    const steer = simSel + `<p>PC steering: <select data-ch="pcSteer"><option value="0" ${prefs.follow ? '' : 'selected'}>Hold click to steer (default)</option><option value="1" ${prefs.follow ? 'selected' : ''}>Drag without click (ball follows the pointer)</option></select></p><p class="tip">On a phone you always steer with your finger. In a game, hold where you want to go; your ball turns toward it as fast as its DA allows.</p>`;
+    const inbox = `<div class="card"><h2 style="margin-top:0">Inbox</h2>${st.inbox.filter(m => m.kind !== 'offer').slice(0, 14).map(m => `<div class="news"><span class="when">S${m.season}${m.week && m.week <= 12 && m.phase === 'regular' ? ' W' + m.week : ''}</span>${esc(m.text)}</div>`).join('') || '<p class="muted">Nothing yet.</p>'}</div>`;
+    if (!p) return `<h1>🎮 ${esc(c.name)} <span class="muted" style="font-size:15px">· draft prospect</span></h1>
+      <div class="row"><div class="card"><h2 style="margin-top:0">Waiting for your draft</h2><p>Season ${st.season} plays out without you (quickly). Then you play your three combine games live, and the teams draft for Season ${st.season + 1} from what they saw.</p>
+        <p>Speed <b>${c.spe}</b> · Dexterity <b>${c.dex}</b> · DA <b>${(c.da + E.CAREER_DA_SHOW).toFixed(1)}</b></p>${steer}</div>${inbox}</div>`;
+    const S = st.season, s = p.seasons[S] || {}, car = O.careerOf(st, p), pt = C.playingTime(st);
+    const rk = t ? (() => { const V = E.Vv(st, t); return E.roster(st, t).map(x => ({ x, v: V(x) })).sort((a, b) => b.v - a.v).findIndex(o => o.x === p) + 1; })() : null;
+    const line = x => `${x.gp || 0} GP · ${(x.gp ? x.ps / x.gp : 0).toFixed(2)} PS/G · ${x.ko || 0} KO · ${x.ast || 0} AST · ${x.tko || 0} TKO · ${x.fo || 0} FO · ${x.reb || 0} REB · ${x.sv || 0} SV`;
+    const recent = t ? st.games.filter(g => g.played && (g.home === t || g.away === t)).slice(-6).reverse() : [];
+    const upcoming = t && st.phase === 'regular' ? M.weekGames(st).filter(g => !g.played && (g.home === t || g.away === t)) : t && st.phase === 'playoffs' ? E.nextPlayoffGames(st).filter(g => g.home === t || g.away === t) : [];
+    const reqErr = C.canRequest(st), rq = C.reqState(st);
+    return `<h1>🎮 ${esc(p.name)} <span class="muted" style="font-size:15px">· ${p.team === 'RET' ? 'retired' : t ? D.NAME[t] : p.team === 'FA' ? 'free agent' : 'in the draft'} · age ${E.age(st, p)}</span></h1>
+      ${p.team === 'RET' ? retiredPanel(p) : ''}
+      <div class="row"><div class="card"><h2 style="margin-top:0">You</h2>
+        <p>Speed <b>${p.spe}</b> · Dexterity <b>${p.dex}</b> · DA <b>${E.daText(st, p)}</b> <span class="tip">(the range narrows as you build game tape)</span></p>
+        <p>${draftLine(p)}</p>
+        ${t ? `<p>Coach <b>${esc(E.coachName(st, t))}</b> (${E.coachOf(st, t).title}) has you <b>#${rk}</b> of ${E.roster(st, t).length} on the roster. Lineups come from how you've been playing and how sharply you turn.</p>
+        <p>Playing time this season: <b>${pt.played}</b> of ${pt.games} games.</p>` : ''}
+        <h3>Season ${S}</h3><p>${line(s)}${s.po ? `<br>Playoffs: ${s.po} GP · ${(s.P.ps / s.po).toFixed(2)} PS/G` : ''}</p>
+        <h3>Career</h3><p>${car.gp} games${car.po ? ` + ${car.po} playoff` : ''} · ${(car.ps + car.pps).toFixed(1)} total PS · ${car.awards.length} award${car.awards.length === 1 ? '' : 's'} · ${car.titles.length} ring${car.titles.length === 1 ? '' : 's'}</p>
+        ${t ? `<h3>Trade request</h3><p><button data-a="careerTrade" ${reqErr ? 'disabled' : ''}>Ask for a trade</button> <span class="tip">${reqErr ? esc(reqErr) : `${C.REQ_MAX - rq.n} of ${C.REQ_MAX} left this season (one a week, before the deadline). Your coach decides.`}</span></p>` : ''}
+        ${C.canRetire(st) ? `<h3>Retire</h3><p><button data-a="careerRetire">Retire now</button> <span class="tip">Possible in the offseason, before the saving step. Afterwards you can coach a team or start a new player.</span></p>` : ''}
+        ${steer}</div>
+      <div class="card"><h2 style="margin-top:0">${t ? 'Your team' : 'League'}</h2>
+        ${c.lastBrief ? `<h3>Coach's last briefing</h3>${briefHtml(c.lastBrief)}` : ''}
+        ${upcoming.length ? `<h3>Up next</h3>${upcoming.map(g => `<p>${gameLabel(g)}: ${g.home === t ? 'vs' : 'at'} ${tname(g.home === t ? g.away : g.home)}</p>`).join('')}` : ''}
+        ${recent.length ? `<h3>Recent games</h3>${recent.map(g => `<p>${g.winner === t ? '<span class="good">W</span>' : '<span class="bad">L</span>'} ${g.home === t ? 'vs' : 'at'} ${tname(g.home === t ? g.away : g.home, 1)} by ${g.margin} ${C.isLive(st, g) ? '<span class="chip" style="background:#1c5a33">YOU PLAYED</span>' : '<span class="tip">(bench)</span>'} <button class="small" data-a="watch" data-x="${g.id}">Watch</button></p>`).join('')}` : `<p class="muted">${phaseText()}</p>`}
+      </div>${inbox}</div>
+      ${careerStatsCard(p)}
+      ${tradeHistoryCard(p)}`;
+  };
+  // How you entered the league: your draft pick, an undrafted signing, or a Season 1 roster spot.
+  function draftLine(p) {
+    let k = p.pick;
+    if (!k) { const n = st.news.find(x => x.kind === 'draft' && x.text.includes(' select ' + p.name + ' (')); const m = n && n.text.match(/R(\d)\.(\d+)/); if (m) { const v = n.text.match(/\(via (\w+)\) select/); k = { round: +m[1], slot: +m[2], overall: (+m[1] - 1) * 12 + +m[2], via: v ? Object.keys(D.MONTH).find(t => D.MONTH[t] === v[1]) : null }; } }
+    if (k) return `Drafted <b>round ${k.round}, pick ${k.slot}</b> (#${k.overall} overall) by the ${D.NAME[p.draftedBy] || '?'}${k.via ? ` (pick from ${D.MONTH[k.via]})` : ''} in the Season ${p.drafted} draft.`;
+    if (p.drafted === 1) return `Started Season 1 on the ${D.NAME[st.career && st.career.team0] || D.NAME[p.draftedBy] || 'team'} (no draft).`;
+    return `Undrafted in the Season ${p.drafted} draft.`;
+  }
+  // Season-by-season stats (regular season, playoffs underneath) with career totals, and the combine if you had one.
+  function careerStatsCard(p) {
+    const K = ['ko', 'ast', 'tko', 'fo', 'clt', 'reb', 'sv'], num = v => `<td class="num">${+(+v || 0).toFixed(2) === Math.round(+v || 0) ? Math.round(+v || 0) : (+v).toFixed(1)}</td>`;
+    const cells = (label, team, gp, x, ps, cls = '') => `<tr class="${cls}"><td>${label}</td><td>${team}</td><td class="num">${gp}</td>${K.map(k => num(x[k])).join('')}<td class="num">${f2(ps)}</td><td class="num">${gp ? f2(ps / gp) : '–'}</td></tr>`;
+    const seasons = Object.keys(p.seasons).map(Number).sort((a, b) => a - b), tot = { gp: 0, ps: 0 }, po = { gp: 0, ps: 0 };
+    for (const k of K) { tot[k] = 0; po[k] = 0; }
+    let rows = '';
+    if (p.combine) rows += cells('Combine', '', p.combine.gp, p.combine, p.combine.ps, 'muted');
+    for (const S of seasons) {
+      const x = p.seasons[S], t = D.MONTH[x.team] || '';
+      rows += cells(`Season ${S}`, t, x.gp, x, x.ps);
+      if (x.po) rows += cells(`Season ${S} playoffs`, t, x.po, x.P, x.P.ps, 'muted');
+      tot.gp += x.gp; tot.ps += x.ps; po.gp += x.po || 0; po.ps += (x.P && x.P.ps) || 0;
+      for (const k of K) { tot[k] += x[k] || 0; po[k] += (x.P && x.P[k]) || 0; }
+    }
+    rows += cells('<b>Career</b>', '', tot.gp, tot, tot.ps, 'mine');
+    if (po.gp) rows += cells('<b>Career playoffs</b>', '', po.gp, po, po.ps, 'mine');
+    const aw = (p.awards || []).length ? `<p>Awards: ${p.awards.map(([s, k]) => `<span class="pill">S${s} ${O.AWARD_NAME[k] || k}</span>`).join('')}</p>` : '';
+    return `<div class="card"><h2 style="margin-top:0">Stats by season</h2>${aw}<div style="overflow-x:auto"><table><tr><th>Season</th><th>Team</th><th class="num">GP</th>${K.map(k => `<th class="num">${k.toUpperCase()}</th>`).join('')}<th class="num">PS</th><th class="num">PS/GM</th></tr>${rows}</table></div>
+      <p class="tip">Regular season on each season's row, playoffs underneath. Preseason and All-Star games don't count toward stats.</p></div>`;
+  }
+  // Every trade you were part of, newest first, with what each team got.
+  function tradeHistoryCard(p) {
+    const list = st.tradeLog.filter(x => x.aGets.concat(x.bGets).some(a => a.p === p.id)).slice().reverse();
+    const side = (t, gets) => `<b>${D.NAME[t]}</b> get ${esc(M.descr(st, gets.map(a => M.live(st, a)).filter(a => a.p || a.k)) || 'nothing')}`;
+    const when = x => `S${x.season}${x.phase === 'regular' ? ' W' + x.week : x.phase ? ' · ' + (O.PHASE_NAME[x.phase] || x.phase).replace(/^Offseason: /, 'offseason ') : ''}`;
+    return `<div class="card"><h2 style="margin-top:0">Trade history</h2>${list.length ? list.map(x => { const to = x.aGets.some(a => a.p === p.id) ? x.a : x.b, from = to === x.a ? x.b : x.a;
+      return `<div class="news"><span class="when">${when(x)}</span>${tname(from, 1)} → ${tname(to, 1)}: ${side(x.a, x.aGets)}; ${side(x.b, x.bGets)}.</div>`; }).join('') : '<p class="muted">You have not been traded.</p>'}</div>`;
+  }
+  // The coach's post-game briefing (after the game, and the latest one on Home).
+  const briefHtml = b => `<div class="brief"><div class="tip">Post-game briefing · ${esc(b.title || '')}</div><p><b>${esc(b.coach)}:</b> “${esc(b.text)}”</p><div class="tip">${esc(b.line)}</div></div>`;
+  // After retirement: (a) coach a league team under one of your players' names, or (b) a new player for the next draft.
+  function retiredPanel(p) {
+    const C = Cc(), mine = C.pastPlayers(st);
+    return `<div class="row"><div class="card"><h2 style="margin-top:0">Your playing career is over</h2>
+      <h3>Become a coach</h3>
+      <p>Take over a league team, as Coach <select id="rc-who">${mine.map(x => `<option value="${x.id}" ${x === p ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
+        of <select id="rc-team">${D.TEAMS.map(t => `<option value="${t}">${D.NAME[t]} (${esc(E.coachName(st, t))})</option>`).join('')}</select></p>
+      <p><button class="primary" data-a="careerCoach">Become their coach</button> <span class="tip">The save becomes a normal coaching save from here (the current coach steps aside).${mine.length > 1 ? ' Choose which of your players becomes the coach.' : ''}</span></p>
+      <h3>Or play again</h3>
+      <p>New player for the next draft: <input id="ra-name" maxlength="32" placeholder="Name"> Speed <input id="ra-spe" type="number" min="0" max="100" value="60" style="width:60px"> Dexterity <input id="ra-dex" type="number" min="0" max="100" value="60" style="width:60px"> <span class="tip">(120 in total)</span></p>
+      <p><button data-a="careerAgain">Enter the next draft</button></p></div></div>`;
+  }
+  // You were traded: the whole deal and your new coach's welcome.
+  function tradePopup(pu) {
+    modal(`<h2 style="margin-top:0">You've been traded</h2>
+      <p>${tname(pu.from)} → ${tname(pu.to)} <span class="tip">(Season ${pu.season}${pu.phase === 'regular' ? ', week ' + pu.week : ''})</span></p>
+      <div class="msg"><b>The trade</b>${pu.trade.map(t => `<div>${esc(t)}</div>`).join('')}</div>
+      <div class="brief"><p><b>${esc(pu.coach)}</b> <span class="tip">(${esc(pu.title)}, your new coach)</span>: “${esc(pu.welcome)}”</p><div class="tip">You're #${pu.rank} of ${pu.size} on the ${D.NAME[pu.to]} roster.</div></div>
+      <div class="ctrl"><button class="primary" data-a="closeModal">Let's go</button></div>`);
+  }
+  // Your team's roster (read only).
+  V.team = () => {
+    const t = Cc().team(st);
+    if (!t) return `<h1>Team</h1><p class="muted">You're not on a team right now.</p>`;
+    return `<h1>${tname(t)} <span class="muted" style="font-size:15px">· ${rec(t)} · coach ${esc(E.coachName(st, t))}</span></h1><div class="card">${ptable(E.roster(st, t), { sid: 'team' })}</div>`;
+  };
 
   /* ---------------- Preseason ---------------- */
   V.preseason = () => {
@@ -4332,6 +5029,18 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
   const A = {
     view: x => { view = x; render(); $('main').scrollTop = 0; },
     pickTeam: x => { sub.newTeam = x; sub.newName = ($('ng-name') || {}).value || ''; render(); },
+    // Player career: create (Season 1 team or draft prospect), Continue, sim to the combine, trade requests.
+    newCareer: () => {
+      const o = { name: $('cr-name').value, spe: $('cr-spe').value, dex: $('cr-dex').value, start: $('cr-start').value, team: $('cr-team').value, difficulty: sub.newDiff || 'normal' };
+      const e = BBL.C.check(o); if (e) { alert(e); return; }
+      run('Creating the league for your career', async () => { st = await BBL.C.create(ctx(), o); slot = `career-${Date.now()}`; view = 'home'; });
+    },
+    careerStep: () => run(careerPrimary()[0], async () => { await BBL.C.step(st, ctx()); }),
+    careerToCombine: () => run('Simulating to the draft combine', async () => { while (BBL.C.waiting(st) && st.phase !== 'off-prospects') await BBL.C.step(st, ctx()); }),
+    careerRetire: () => { if (!confirm('Retire now? Your playing career ends.')) return; const e = BBL.C.retireNow(st); if (e) alert(e); changed(); },
+    careerCoach: () => { const t = $('rc-team').value, pid = $('rc-who').value; if (!confirm(`Become the coach of the ${D.NAME[t]} as ${st.players[pid].name}? The save becomes a coaching save.`)) return; const e = BBL.C.toCoach(st, t, pid); if (e) { alert(e); return; } view = 'home'; changed(); },
+    careerAgain: () => { const e = BBL.C.again(st, { name: $('ra-name').value, spe: $('ra-spe').value, dex: $('ra-dex').value }); if (e) { alert(e); return; } view = 'home'; changed(); },
+    careerTrade: () => { if (!confirm('Ask your coach for a trade? (You get 3 a season, one a week.)')) return; const r = BBL.C.requestTrade(st); alert(r.text); changed(); },
     newLeague: () => {
       const name = ($('ng-name').value || '').trim() || 'Coach';
       run('Creating your league', async () => {
@@ -4505,6 +5214,8 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
   // While the league works in the background, only these don't touch the season.
   const SAFE = new Set(['view', 'player', 'hofToggle', 'tutorial', 'watch', 'box', 'closeModal', 'psort', 'tradeTab', 'statTab', 'sortStats', 'csvLeaders', 'csvBox', 'export', 'callOut']);
   const CH = {
+    pcSteer: v => { BBL.Play.savePrefs({ follow: v === '1' }); },
+    careerSim: v => { if (st.career) { st.career.simGames = v === '1'; changed(); } },
     tradeTeam: v => { sub.trade = { team: v, give: sub.trade.give, get: new Set(), protect: sub.trade.protect, must: new Set(), result: null }; render(); },
     schedTeam: v => { sub.sched.team = v; render(); },
     schedSeason: v => { sub.sched.season = +v; render(); },
@@ -4526,10 +5237,11 @@ BBL.FUNNY_NAMES = ["Buster Hyman","Barry McCociner","Dang Lin-Wang","Wayne Kerr"
     if (!st) { $('main').innerHTML = sub.showAch ? V.achievements() : await V.start(); return; }
     achCheck();
     if (st.phase === 'fired') { $('main').innerHTML = V.fired(); return; }
+    if (st.career && st.career.popup) { const pu = st.career.popup; delete st.career.popup; setTimeout(() => tradePopup(pu), 0); autosave(); }
     $('main').innerHTML = (V[view] || V.home)();
   }
   document.addEventListener('click', e => {
-    const el = e.target.closest('[data-a]'); if (!el || busy) return;
+    const el = e.target.closest('[data-a]'); if (!el || (busy && el.dataset.a !== 'closeModal')) return;   // a live career game can be closed (it plays out)
     const a = el.dataset.a;
     if (bg && !SAFE.has(a)) { e.preventDefault(); alert('The league is still getting ready for next week — one moment.'); return; }
     const f = A[a]; if (f) { e.preventDefault(); f(el.dataset.x, el.dataset.y); }
